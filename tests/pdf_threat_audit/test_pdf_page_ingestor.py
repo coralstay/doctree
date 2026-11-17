@@ -142,10 +142,10 @@ def test_parse_pdf_directory_mirroring_and_ocr_cache(tmp_path: Path):
     res_bpf = parse_pdf_to_content_data(bpf_pdf, verify=True)
     assert res_bpf.content_name == "BPF-tooling"
     assert res_bpf.output_dir == proj / "content_data" / "BPF-tooling"
-    assert (res_bpf.output_dir / "BPF-tooling-1page.md").is_file()
+    assert (res_bpf.output_dir / "BPF-tooling-1page.txt").is_file()
     assert (
         "<!-- source_pdf: contents/BPF-tooling/BPF-성능-분석-도구.pdf | page: 1 -->"
-        in (res_bpf.output_dir / "BPF-tooling-1page.md").read_text(encoding="utf-8")
+        in (res_bpf.output_dir / "BPF-tooling-1page.txt").read_text(encoding="utf-8")
     )
     bpf_index = json.loads(res_bpf.index_json_path.read_text(encoding="utf-8"))
     assert bpf_index["source_pdf"] == "contents/BPF-tooling/BPF-성능-분석-도구.pdf"
@@ -159,11 +159,11 @@ def test_parse_pdf_directory_mirroring_and_ocr_cache(tmp_path: Path):
     track_index = json.loads(res_track.index_json_path.read_text(encoding="utf-8"))
     assert track_index["source_pdf"] == "contents/linux-kernel/BPF-tooling/BPF-성능-분석-도구.pdf"
 
-    # 2) 스캔본 PDF (빈 텍스트 스트림) + .ocr-cache/page_0001.txt 연동 검증
+    # 2) 스캔본 PDF (빈 텍스트 스트림) + .ocr-cache/page_0001.ocr.txt (및 .vlm.txt/.txt) 연동 검증
     scanned_pdf = proj / "contents" / "spring" / "01_toby" / "스캔도서.pdf"
     scanned_pdf.parent.mkdir(parents=True, exist_ok=True)
     scanned_pdf.write_bytes(b"%PDF-1.7\n1 0 obj << /Type /Page >>\nstream\n()\nendstream\nendobj\n%%EOF\n")
-    ocr_file = proj / "contents" / ".ocr-cache" / "01_toby" / "page_0001.txt"
+    ocr_file = proj / "contents" / ".ocr-cache" / "01_toby" / "page_0001.ocr.txt"
     ocr_file.parent.mkdir(parents=True, exist_ok=True)
     ocr_file.write_text(
         "CHAPTER: 01_IoC_Container\n\n"
@@ -174,10 +174,10 @@ def test_parse_pdf_directory_mirroring_and_ocr_cache(tmp_path: Path):
     )
     res_ocr = parse_pdf_to_content_data(scanned_pdf, verify=True)
     assert res_ocr.passed_pages == 1
-    ocr_md = (res_ocr.output_dir / "01_toby-1page.md").read_text(encoding="utf-8")
-    assert "# 01_IoC_Container" in ocr_md
-    assert "## 01_BeanFactory" in ocr_md
-    assert "```java\nclass BeanFactory { int id() { return 1; } }\n```" in ocr_md
+    ocr_txt_out = (res_ocr.output_dir / "01_toby-1page.txt").read_text(encoding="utf-8")
+    assert "# 01_IoC_Container" in ocr_txt_out
+    assert "## 01_BeanFactory" in ocr_txt_out
+    assert "```java\nclass BeanFactory { int id() { return 1; } }\n```" in ocr_txt_out
 
 
 def test_verify_code_and_dot_blocks_and_single_page_warn_branches(tmp_path: Path):

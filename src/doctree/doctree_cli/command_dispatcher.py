@@ -999,9 +999,9 @@ def _register_pipeline_subparsers(  # ---- 19
 
     p_parse = subparsers.add_parser(
         "parse",
-        help="페이지별 PDF 파싱(.md + 크롭 .png + DOT .svg) 및 원본 PDF 5대 동일성 기계 검증",
+        help="페이지별 PDF 파싱(.txt 중간결과물 + 크롭 .png + DOT .svg) 및 원본 PDF 5대 동일성 기계 검증",
         description=(
-            "[Step 3] 로컬 PDF를 페이지별 마크다운(*-Npage.md), 크롭 이미지(.png), Graphviz DOT 다이어그램(.svg),\n"
+            "[Step 3] 로컬 PDF를 페이지별 텍스트 중간결과물(*-Npage.txt), 크롭 이미지(.png), Graphviz DOT 다이어그램(.svg),\n"
             "및 index.json으로 파싱하고 원본 PDF와의 5대 동일성을 기계적으로 검증합니다."
         ),
         epilog=(

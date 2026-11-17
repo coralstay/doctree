@@ -143,8 +143,8 @@ def test_build_practice_katas_across_languages_and_idempotency(tmp_path: Path):
     index_path = content_dir / "index.json"
     idx_data = json.loads(index_path.read_text(encoding="utf-8"))
     idx_data.pop("toc", None)
-    # 마크다운 파일이 없는 페이지도 안전하게 기본 템플릿으로 생성되는지 확인하기 위해 2페이지 md 삭제
-    (content_dir / "파이썬마스터-2page.md").unlink()
+    # 중간결과물 파일이 없는 페이지도 안전하게 기본 템플릿으로 생성되는지 확인하기 위해 2페이지 txt 삭제
+    (content_dir / "파이썬마스터-2page.txt").unlink()
     index_path.write_text(json.dumps(idx_data), encoding="utf-8")
 
     for lang in ("cpp", "java", "sql"):
@@ -177,9 +177,9 @@ def test_build_practice_katas_track_hierarchy_mirroring_and_pitfalls(tmp_path: P
     track_kata_dir = res_track_kata.kata_dirs[0]
     assert track_kata_dir == proj / "practice" / "c-and-cpp" / "08_prof_cpp" / "01_Memory" / "01_RAII"
     track_readme = (track_kata_dir / "README.md").read_text(encoding="utf-8")
-    assert "../../../../../content_data/c-and-cpp/08_prof_cpp/08_prof_cpp-1page.md" in track_readme
+    assert "../../../../../content_data/c-and-cpp/08_prof_cpp/08_prof_cpp-1page.txt" in track_readme
     assert (
-        track_kata_dir / "../../../../../content_data/c-and-cpp/08_prof_cpp/08_prof_cpp-1page.md"
+        track_kata_dir / "../../../../../content_data/c-and-cpp/08_prof_cpp/08_prof_cpp-1page.txt"
     ).resolve().is_file()
     track_pitfalls = (track_kata_dir / "PITFALLS.md").read_text(encoding="utf-8")
     assert "- Double free when raw pointer is copied" in track_pitfalls

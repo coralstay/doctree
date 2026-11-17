@@ -7,7 +7,7 @@
 # created_date: '2026-11-06'
 # updated_date: '2026-11-06'
 # ---
-"""중간 결과물(content_data/<도서명>/*page.md)을 장·절·주제별로 묶어 실습·테스트 프레임워크(practice/)를 생성하는 빌더 (Step 4: doctree practice)."""
+"""중간 결과물(content_data/<도서명>/*page.txt)을 장·절·주제별로 묶어 실습·테스트 프레임워크(practice/)를 생성하는 빌더 (Step 4: doctree practice)."""
 from __future__ import annotations
 
 import json
@@ -296,13 +296,18 @@ def _group_toc_by_chapter_and_section(
 
 
 def _read_safe_markdown_file(c_dir: Path, md_name: str) -> str | None:  # ---- 2
-    """c_dir 내부의 안전한 마크다운 파일이면 본문 문자열을 반환하고, 경로 탈출이나 미존재 시 None을 반환한다."""
+    """c_dir 내부의 안전한 중간 결과물(.txt 우선, 레거시 .md 호환)이면 본문을 반환하고, 경로 탈출/미존재 시 None을 반환한다."""
     norm_md = normalize_nfc(md_name)
     safe_name = Path(norm_md).name if norm_md.isprintable() and "\\" not in norm_md else ""
     if not safe_name or safe_name != norm_md or safe_name in (".", ".."):
         return None
     md_path = c_dir / safe_name
-    return md_path.read_text(encoding="utf-8") if md_path.is_file() else None
+    if md_path.is_file():
+        return md_path.read_text(encoding="utf-8")
+    # index.json과 실제 파일 확장자(.txt <-> .md) 간 과도기 호환 폴백
+    alt_suffix = ".md" if md_path.suffix == ".txt" else ".txt"
+    alt_path = md_path.with_suffix(alt_suffix)
+    return alt_path.read_text(encoding="utf-8") if alt_path.is_file() else None
 
 
 def _extract_markdown_highlights(
@@ -416,7 +421,7 @@ def _build_single_kata_package(  # ---- 3
 ) -> Path:
     pages = tuple(_parse_page_number(e.get("page"), default=1) for e in entries)
     md_files = tuple(
-        normalize_nfc(str(e.get("md_file") or "")).strip() or f"{ctx.content_name}-{p}page.md"
+        normalize_nfc(str(e.get("md_file") or "")).strip() or f"{ctx.content_name}-{p}page.txt"
         for e, p in zip(entries, pages, strict=True)
     )
     body_snippets, extracted_dot, extracted_code = _extract_markdown_highlights(

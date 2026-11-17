@@ -238,17 +238,20 @@ def _extract_lines_and_figures_from_chunk(
 
 
 def _read_ocr_cache_text(src_pdf: Path, content_name: str, page_num: int) -> str:  # ---- 3
-    """페이지별 OCR 캐시(.ocr-cache/**/page_NNNN.txt)가 존재하면 NFC 정규화된 텍스트를 반환한다."""
-    page_file = f"page_{page_num:04d}.txt"
+    """페이지별 OCR/VLM 캐시(`.vlm.txt` > `.ocr.txt` > 구형 `.txt`)가 존재하면 NFC 정규화된 텍스트를 반환한다."""
     contents_root = _find_contents_ancestor(src_pdf) or src_pdf.parent
-    candidates = (
-        src_pdf.parent / ".ocr-cache" / page_file,
-        src_pdf.parent / ".ocr-cache" / content_name / page_file,
-        contents_root / ".ocr-cache" / content_name / page_file,
+    candidate_dirs = (
+        src_pdf.parent / ".ocr-cache",
+        src_pdf.parent / ".ocr-cache" / content_name,
+        src_pdf.parent / ".ocr" / content_name,
+        contents_root / ".ocr-cache" / content_name,
+        contents_root / content_name / ".ocr" / content_name,
     )
-    for cand in candidates:
-        if cand.is_file():
-            return normalize_nfc(cand.read_text(encoding="utf-8", errors="replace")).replace("\x00", "")
+    for cdir in candidate_dirs:
+        for suffix in (".vlm.txt", ".ocr.txt", ".txt"):
+            cand = cdir / f"page_{page_num:04d}{suffix}"
+            if cand.is_file() and cand.stat().st_size > 0:
+                return normalize_nfc(cand.read_text(encoding="utf-8", errors="replace")).replace("\x00", "")
     return ""
 
 
@@ -431,9 +434,9 @@ def verify_single_page(  # ---- 6
     *,
     dot_bin: str = "dot",
 ) -> PageVerificationRecord:
-    """단일 페이지 마크다운과 원본 PDF 페이지 간 5대 동일성을 기계적으로 검증한다."""
+    """단일 페이지 중간 결과물(.txt/.md)과 원본 PDF 페이지 간 5대 동일성을 기계적으로 검증한다."""
     page_num = raw_page.page_number
-    md_filename = f"{content_name}-{page_num}page.md"
+    md_filename = md_path.name or f"{content_name}-{page_num}page.txt"
 
     if not md_path.is_file():
         return PageVerificationRecord(
@@ -582,7 +585,7 @@ def parse_pdf_to_content_data(  # ---- 7
     page_records = tuple(
         PageVerificationRecord(
             page=rp.page_number,
-            md_file=f"{content_name}-{rp.page_number}page.md",
+            md_file=f"{content_name}-{rp.page_number}page.txt",
             token_recall=1.0,
             numbers_matched=True,
             figures_detected=rp.figures_detected,
@@ -650,11 +653,18 @@ def verify_content_data(  # ---- 8
 
     sha256, raw_pages = preloaded_pages if preloaded_pages is not None else extract_raw_pdf_pages(src_pdf)
 
+    def _resolve_page_ir_path(pno: int) -> Path:
+        txt_path = out_dir / f"{content_name}-{pno}page.txt"
+        if txt_path.is_file():
+            return txt_path
+        legacy_md = out_dir / f"{content_name}-{pno}page.md"
+        return legacy_md if legacy_md.is_file() else txt_path
+
     records = [
         verify_single_page(
             content_name,
             rp,
-            out_dir / f"{content_name}-{rp.page_number}page.md",
+            _resolve_page_ir_path(rp.page_number),
             assets_dir,
             dot_bin=dot_bin,
         )

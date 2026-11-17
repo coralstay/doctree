@@ -50,8 +50,8 @@ _FILE_TEMPLATES: Final[Mapping[str, str]] = MappingProxyType({  # ---- 1
 > freeride (`{profile}` 프로필) 표준 디렉토리 규격에 따라 구성된 프로젝트 워크스페이스입니다.
 
 ## 표준 디렉토리 구조 및 1:1 미러링 규격
-- `content_data/`: `contents/<도서명>/`를 1:1로 미러링한 페이지별 PDF 파싱 중간 결과물 (`index.json`, `*-Npage.md`, `assets/*.{png,svg}`)
-- `contents/`: 구글 드라이브에서 가져온 원본 도서 PDF 보관소. 도서 파일명과 같은 이름의 디렉토리 아래에 위치 (`.gitignore` 대상, 예: `contents/BPF-tooling/*.pdf`)
+- `content_data/`: `contents/<도서명>/`를 1:1로 미러링한 페이지별 PDF 파싱 중간 결과물 (`index.json`, `*-Npage.txt`, `*.txt` IR, `assets/*.{png,svg}`)
+- `contents/`: 구글 드라이브에서 가져온 원본 도서 PDF 및 2단 VLM 전처리/구조화 중간 산출물 (`.ocr/<도서명>/page_NNNN.{ocr.txt,vlm.txt,md}`) 보관소 (`.gitignore` 대상)
 - `practice/`: `<도서명>/<장>/<절>` 계층으로 생성된 4대 표준 파일(`README.md`, `PITFALLS.md`, `main.*`, `test.*`) 및 `.skeleton/` 실습(Kata)과 단위 테스트 코드
 - `scripts/`: 실습 실행·테스트·초기화·역추적·스니펫 도구
 - `tips/`: `[[snippet]]` / `@snippet` 마커로 추출된 퍼블리시 전 스니펫 레지스트리(`snippets_registry.json`), 대시보드(`snippets.md`), 블로그 원고(`posts/`)
@@ -62,8 +62,8 @@ _FILE_TEMPLATES: Final[Mapping[str, str]] = MappingProxyType({  # ---- 1
 
 본 프로젝트는 `doctree scaffold {profile}` 명령으로 표준 구조가 강제·검증됩니다.
 
-1. `content_data/`: `contents/<도서명>/`를 1:1로 미러링한 페이지별 마크다운 + 크롭 이미지(`.png`) + Graphviz DOT 벡터 도식(`.svg`) + `index.json`
-2. `contents/`: 원본 도서 PDF (`doctree pull` 대상, 도서 파일명과 같은 `contents/<도서명>/`)
+1. `content_data/`: `contents/<도서명>/`를 1:1로 미러링한 페이지별 텍스트 IR(`*-Npage.txt`, `*.txt`) + 크롭 이미지(`.png`) + Graphviz DOT 벡터 도식(`.svg`) + `index.json`
+2. `contents/`: 원본 도서 PDF (`doctree pull` 대상) 및 단계별 전처리 정본(`page_NNNN.ocr.txt` -> `page_NNNN.vlm.txt` -> `page_NNNN.md`)
 3. `practice/`: `practice/<도서명>/<장>/<절>/` 계층 아래 읽기 전용 가이드(`README.md`, `PITFALLS.md`, `assets/`, `.skeleton/`)와 학습자가 직접 타이핑하며 검증하는 실습 파일(`main.*`, `test.*`)로 분리된 4대 표준 실습 패키지
 4. `scripts/`: 실습 실행·테스트·초기화·역추적·스니펫 도구
 5. `tips/`: 퍼블리시 전 스니펫 검증 레지스트리(`snippets_registry.json`), 마크다운 대시보드(`snippets.md`), 승인된 포스트 초안(`posts/`)

@@ -228,7 +228,7 @@ def build_default_toc_entry(
         "page": page_number,
         "chapter": normalize_nfc(chapter_title).strip() or DEFAULT_TOC_CHAPTER,
         "section": normalize_nfc(section_title).strip() or f"{page_number:02d}_{default_section_suffix}",
-        "md_file": normalize_nfc(md_file).strip() or f"{content_name}-{page_number}page.md",
+        "md_file": normalize_nfc(md_file).strip() or f"{content_name}-{page_number}page.txt",
     }
 
 
