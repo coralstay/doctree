@@ -31,12 +31,18 @@ dev = [
     "ruff>=0.8.0",
     "vulture>=2.14",
 ]
+pipeline = [
+    "google-genai>=1.0.0",
+]
 
 [project.scripts]
 doctree = "doctree.doctree_cli.command_dispatcher:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"doctree.pipeline" = ["ocr_pdf.swift"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

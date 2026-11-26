@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import Any, Final
 
 from doctree.runtime_env.boundary_errors import ClassificationError
+from doctree.runtime_env.track_manifest import load_track_manifest
 from doctree.runtime_env.workspace_settings import (
     DEFAULT_TOC_CHAPTER,
     PathLike,
@@ -35,6 +36,7 @@ __all__ = [
     "PracticeBuildResult",
     "backfill_practice_pitfalls",
     "build_practice_katas",
+    "build_practice_katas_from_items",
     "resolve_language_extension",
     "verify_practice_katas",
 ]
@@ -48,6 +50,8 @@ SUPPORTED_LANG_MAP: Final[Mapping[str, str]] = MappingProxyType(
         "c": "cpp",
         "java": "java",
         "sql": "sql",
+        "ts": "ts",
+        "typescript": "ts",
     }
 )
 
@@ -92,18 +96,31 @@ _PATH_KEYWORD_LANG_RULES: Final[tuple[tuple[str, str], ...]] = (
 )
 
 
+def _resolve_track_manifest_lang(content_data_dir: Path) -> str | None:
+    resolved = content_data_dir.resolve()
+    for ancestor in (resolved, *resolved.parents):
+        manifest = load_track_manifest(ancestor)
+        if manifest is not None and manifest.target_lang in SUPPORTED_LANG_MAP:
+            return SUPPORTED_LANG_MAP[manifest.target_lang]
+    return None
+
+
 def resolve_language_extension(
     content_data_dir: Path,
     explicit_lang: str | None = None,
 ) -> str:
-    """명시적 언어 옵션 또는 프로젝트 경로명으로부터 실습 코드 확장자(py/cpp/java/sql)를 결정한다."""
+    """명시적 언어 옵션, `.doctree-track.yaml` 또는 경로명에서 실습 확장자(`py`/`cpp`/`java`/`sql`/`ts`)를 결정한다."""
     if explicit_lang is not None:
         key = explicit_lang.strip().lower()
         if key not in SUPPORTED_LANG_MAP:
             raise ClassificationError(
-                f"지원하지 않는 실습 언어입니다: {explicit_lang!r} (지원: py, cpp, java, sql)"
+                f"지원하지 않는 실습 언어입니다: {explicit_lang!r} (지원: py, cpp, java, sql, ts)"
             )
         return SUPPORTED_LANG_MAP[key]
+
+    track_lang = _resolve_track_manifest_lang(content_data_dir)
+    if track_lang is not None:
+        return track_lang
 
     parts_lower = "/".join(part.lower() for part in content_data_dir.parts)
     for keyword, ext in _PATH_KEYWORD_LANG_RULES:
@@ -135,6 +152,7 @@ _DEFAULT_REF_CODE_BY_LANG: Final[Mapping[str, str]] = MappingProxyType(
             "}"
         ),
         "sql": "SELECT 42 AS kata_result;",
+        "ts": "export function solveKata(): number {\n  return 42;\n}\n",
         "py": (
             "def solve_kata() -> int:\n"
             "    return 42\n\n\n"
@@ -149,7 +167,40 @@ _COMMENT_PREFIX_BY_LANG: Final[Mapping[str, str]] = MappingProxyType(
         "cpp": "//",
         "java": "//",
         "sql": "--",
+        "ts": "//",
         "py": "#",
+    }
+)
+
+_TEST_TEMPLATE_BY_LANG: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "cpp": (
+            "// Unit test: {header}\n"
+            "#include <cassert>\n"
+            "#include <iostream>\n\n"
+            "int main() {\n"
+            '    std::cout << "PASS: {section_slug}" << std::endl;\n'
+            "    return 0;\n"
+            "}\n"
+        ),
+        "java": (
+            "// Unit test: {header}\n"
+            "public class Test {\n"
+            "    public static void main(String[] args) {\n"
+            '        System.out.println("PASS: {section_slug}");\n'
+            "    }\n"
+            "}\n"
+        ),
+        "sql": "-- Unit test: {header}\nEXPLAIN {ref_code}\n",
+        "ts": '// Unit test: {header}\nconsole.log("PASS: {section_slug}");\n',
+        "py": (
+            "# Unit test: {header}\n"
+            "import pathlib\n\n"
+            'if __name__ == "__main__":\n'
+            '    main_file = pathlib.Path(__file__).with_name("main.py")\n'
+            "    assert main_file.is_file()\n"
+            '    print("PASS: {section_slug}")\n'
+        ),
     }
 )
 
@@ -162,42 +213,17 @@ def _default_main_and_test_templates(
     target_code: str,
     lang_ext: str,
 ) -> tuple[str, str, str]:
-    """언어별(py/cpp/java/sql) 목표 코드, 스켈레톤 main.<ext>, 단위 테스트 test.<ext>를 반환한다."""
+    """언어별(py/cpp/java/sql/ts) 목표 코드, 스켈레톤 main.<ext>, 단위 테스트 test.<ext>를 반환한다."""
     header = f"content={content_name} | chapter={chapter_dir} | section={section_slug} | pages={pages_label}"
     comment = _COMMENT_PREFIX_BY_LANG[lang_ext]
     ref_code = target_code or _DEFAULT_REF_CODE_BY_LANG[lang_ext]
     main_code = f"{comment} @snippet {section_slug}\n{comment} {header}\n{ref_code}\n"
-
-    if lang_ext == "cpp":
-        test_code = (
-            f"// Unit test: {header}\n"
-            "#include <cassert>\n"
-            "#include <iostream>\n\n"
-            "int main() {\n"
-            f'    std::cout << "PASS: {section_slug}" << std::endl;\n'
-            "    return 0;\n"
-            "}\n"
-        )
-    elif lang_ext == "java":
-        test_code = (
-            f"// Unit test: {header}\n"
-            "public class Test {\n"
-            "    public static void main(String[] args) {\n"
-            f'        System.out.println("PASS: {section_slug}");\n'
-            "    }\n"
-            "}\n"
-        )
-    elif lang_ext == "sql":
-        test_code = f"-- Unit test: {header}\nEXPLAIN {ref_code}\n"
-    else:
-        test_code = (
-            f"# Unit test: {header}\n"
-            "import pathlib\n\n"
-            'if __name__ == "__main__":\n'
-            '    main_file = pathlib.Path(__file__).with_name("main.py")\n'
-            "    assert main_file.is_file()\n"
-            f'    print("PASS: {section_slug}")\n'
-        )
+    test_code = (
+        _TEST_TEMPLATE_BY_LANG[lang_ext]
+        .replace("{header}", header)
+        .replace("{section_slug}", section_slug)
+        .replace("{ref_code}", ref_code)
+    )
     return ref_code, main_code, test_code
 
 
@@ -205,7 +231,7 @@ def _parse_page_number(raw_page: Any, default: int = 1) -> int:
     """페이지 번호 필드를 1 이상의 정수로 안전하게 파싱한다."""
     if type(raw_page) is int and raw_page >= 1:
         return raw_page
-    if isinstance(raw_page, str) and (stripped := raw_page.strip()).isascii() and stripped.isdigit():
+    if isinstance(raw_page, str) and (stripped := raw_page.strip().lstrip("pP.")).isascii() and stripped.isdigit():
         return max(1, int(stripped))
     return default
 
@@ -413,6 +439,27 @@ def _build_pitfalls_markdown(
     )
 
 
+def _write_kata_files(
+    ctx: _KataBuildContext,
+    kata_dir: Path,
+    texts: tuple[str, str],
+    codes: tuple[str, str],
+) -> Path:
+    readme_text, pitfalls_text = texts
+    main_code, test_code = codes
+    for file_path, file_content, is_readonly in (
+        (kata_dir / "README.md", readme_text, True),
+        (kata_dir / "PITFALLS.md", pitfalls_text, True),
+        (kata_dir / ".skeleton" / f"main.{ctx.lang_ext}", main_code, True),
+        (kata_dir / ".skeleton" / f"test.{ctx.lang_ext}", test_code, True),
+        (kata_dir / f"main.{ctx.lang_ext}", main_code, False),
+        (kata_dir / f"test.{ctx.lang_ext}", test_code, False),
+    ):
+        if ctx.overwrite or not file_path.is_file():
+            atomic_write_text(file_path, file_content, readonly=is_readonly)
+    return kata_dir
+
+
 def _build_single_kata_package(  # ---- 3
     ctx: _KataBuildContext,
     ch_slug: str,
@@ -458,19 +505,86 @@ def _build_single_kata_package(  # ---- 3
         f"```{ctx.lang_ext}\n{ref_code}\n```\n\n```text\nPASS: {sec_slug}\n```\n"
     )
     pitfalls_text = _build_pitfalls_markdown(ctx, ch_slug, sec_slug, pages_label, pitfall_notes)
+    return _write_kata_files(ctx, kata_dir, (readme_text, pitfalls_text), (main_code, test_code))
 
-    for file_path, file_content, is_readonly in (
-        (kata_dir / "README.md", readme_text, True),
-        (kata_dir / "PITFALLS.md", pitfalls_text, True),
-        (kata_dir / ".skeleton" / f"main.{ctx.lang_ext}", main_code, True),
-        (kata_dir / ".skeleton" / f"test.{ctx.lang_ext}", test_code, True),
-        (kata_dir / f"main.{ctx.lang_ext}", main_code, False),
-        (kata_dir / f"test.{ctx.lang_ext}", test_code, False),
-    ):
-        if ctx.overwrite or not file_path.is_file():
-            atomic_write_text(file_path, file_content, readonly=is_readonly)
 
-    return kata_dir
+def _build_kata_from_ir_item(
+    ctx: _KataBuildContext,
+    index: int,
+    item: Mapping[str, Any],
+) -> tuple[str, Path]:
+    raw_ch = str(item.get("section_dir") or item.get("chapter_dir") or DEFAULT_TOC_CHAPTER)
+    ch_slug = _slugify(raw_ch, 1)
+    raw_sec = str(item.get("section_slug") or item.get("slug") or item.get("title") or f"item_{index}")
+    sec_slug = _slugify(raw_sec, index)
+    page_num = _parse_page_number(item.get("page"), default=1)
+    pages_label = f"{page_num}p"
+    kata_dir = ctx.practice_content_dir / ch_slug / sec_slug
+
+    dot_code = _build_kata_dot_code(ctx.content_name, ch_slug, sec_slug, (page_num,), "")
+    svg_filename = f"{sec_slug}-diag1.svg"
+    render_dot_to_svg(dot_code, kata_dir / "assets" / svg_filename, dot_bin=ctx.dot_bin)
+
+    item_lang = SUPPORTED_LANG_MAP.get(str(item.get("lang") or "").strip().lower(), ctx.lang_ext)
+    raw_target = str(item.get("target_code") or "").strip()
+    ref_code, default_main, default_test = _default_main_and_test_templates(
+        ctx.content_name, ch_slug, sec_slug, pages_label, raw_target, item_lang
+    )
+    custom_test = str(item.get("test_code") or "").strip() or default_test
+    expected_out = str(item.get("expected_output") or "").strip() or f"PASS: {sec_slug}"
+    concept_text = str(item.get("concept") or "").strip() or f"{ctx.content_name} {sec_slug} 핵심 개념"
+    raw_pitfalls = item.get("pitfalls")
+    pitfalls = [str(p) for p in raw_pitfalls] if isinstance(raw_pitfalls, (list, tuple)) else []
+
+    readme_text = (
+        f"# {ctx.content_name} — {item.get('title') or sec_slug} ({pages_label})\n\n"
+        f"## 1. 핵심 개념 및 원리\n\n{concept_text}\n\n"
+        f"![DOT 다이어그램](assets/{svg_filename})\n\n"
+        f"## 2. 따라 칠 목표 코드 및 예상 출력\n\n"
+        f"```{item_lang}\n{ref_code}\n```\n\n```text\n{expected_out}\n```\n"
+    )
+    pitfalls_text = _build_pitfalls_markdown(ctx, ch_slug, sec_slug, pages_label, pitfalls)
+    item_ctx = _KataBuildContext(
+        ctx.content_dir, ctx.practice_content_dir, ctx.content_name, item_lang, ctx.overwrite, ctx.dot_bin
+    )
+    return ch_slug, _write_kata_files(item_ctx, kata_dir, (readme_text, pitfalls_text), (default_main, custom_test))
+
+
+def build_practice_katas_from_items(
+    content_data_dir: PathLike,
+    items: Sequence[Mapping[str, Any]],
+    *,
+    practice_root: PathLike | None = None,
+    lang: str | None = None,
+    overwrite: bool = False,
+    dot_bin: str = "dot",
+) -> PracticeBuildResult:
+    """통합 섹션형 `.txt` IR(또는 레거시 `ITEMS`) 항목 목록으로 `practice/<도서>/<장>/<절>/` 패키지를 생성한다."""
+    c_dir = Path(content_data_dir).resolve()
+    content_name = normalize_nfc(c_dir.name)
+    if not items:
+        raise ClassificationError(f"{c_dir}: 생성할 실습 IR 항목이 비어 있습니다.")
+    ctx = _KataBuildContext(
+        content_dir=c_dir,
+        practice_content_dir=_resolve_practice_dir(c_dir, content_name, practice_root),
+        content_name=content_name,
+        lang_ext=resolve_language_extension(c_dir, explicit_lang=lang),
+        overwrite=overwrite,
+        dot_bin=dot_bin,
+    )
+    kata_dirs: list[Path] = []
+    chapters_seen: set[str] = set()
+    for idx, item in enumerate(items, 1):
+        ch_slug, k_dir = _build_kata_from_ir_item(ctx, idx, item)
+        chapters_seen.add(ch_slug)
+        kata_dirs.append(k_dir)
+    return PracticeBuildResult(
+        content_name=ctx.content_name,
+        practice_content_dir=ctx.practice_content_dir,
+        lang_ext=ctx.lang_ext,
+        chapters_count=len(chapters_seen),
+        kata_dirs=tuple(kata_dirs),
+    )
 
 
 def build_practice_katas(  # ---- 4

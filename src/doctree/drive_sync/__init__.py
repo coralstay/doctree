@@ -38,6 +38,12 @@ _EXPORTS = MappingProxyType({
     "format_sync_report": "workspace_sync_engine",
     "pull_drive_pdf_to_project": "workspace_sync_engine",
     "scan_workspace_contents": "workspace_sync_engine",
+    "RelocationMove": "contents_organizer",
+    "RelocationPlan": "contents_organizer",
+    "apply_contents_relocation": "contents_organizer",
+    "format_relocation_plan": "contents_organizer",
+    "plan_contents_relocation": "contents_organizer",
+    "resolve_project_dir": "contents_organizer",
 })
 
 __all__ = list(_EXPORTS)

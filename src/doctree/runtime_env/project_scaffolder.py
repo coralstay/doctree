@@ -14,9 +14,10 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Any, Final
 
 from doctree.runtime_env.layout_profile_store import get_layout_value, load_layout_profiles
+from doctree.runtime_env.track_manifest import TrackManifest, load_track_manifest
 from doctree.runtime_env.workspace_settings import (
     PROJECT_LAYOUT_PROFILES_FILE,
     PathLike,
@@ -306,6 +307,32 @@ def _ensure_profile_directories(
     return tuple(created_dirs), tuple(existing_dirs)
 
 
+_DOC_GUIDE_FILES: Final[frozenset[str]] = frozenset({"PROJECT_STRUCTURE.md", "PRACTICE_GUIDE.md"})
+
+
+def _map_required_file(rel_file: str, track: TrackManifest) -> str:
+    if track.docs_in_readme and (rel_file in _DOC_GUIDE_FILES or rel_file.startswith("docs/")):
+        return "README.md"
+    if track.cli_entrypoint and rel_file.startswith("scripts/") and rel_file.endswith(".sh"):
+        return track.cli_entrypoint
+    return rel_file
+
+
+def _resolve_effective_requirements(
+    spec: Mapping[str, Any],
+    root: Path,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """레이아웃 프로필 기본 규격에 `.doctree-track.yaml` 오버라이드를 합쳐 `(필수 파일, gitignore 항목)`을 반환한다."""
+    track = load_track_manifest(root)
+    base_files = tuple(spec["required_files"])
+    base_ignores = tuple(spec["gitignore_entries"])
+    if track is None:
+        return base_files, base_ignores
+    required_files = tuple(dict.fromkeys(_map_required_file(item, track) for item in base_files))
+    gitignore_entries = tuple(dict.fromkeys((*base_ignores, *track.gitignore_entries)))
+    return required_files, gitignore_entries
+
+
 def scaffold_project(  # ---- 3
     profile: str,
     target_dir: PathLike,
@@ -321,6 +348,7 @@ def scaffold_project(  # ---- 3
     root = Path(target_dir).resolve()
     root.mkdir(parents=True, exist_ok=True)
     project_name = normalize_nfc(root.name)
+    required_files, gitignore_entries = _resolve_effective_requirements(spec, root)
 
     created_dirs, existing_dirs = _ensure_profile_directories(root, spec["directories"])
     created_files: list[str] = []
@@ -328,10 +356,10 @@ def scaffold_project(  # ---- 3
 
     gitignore_created, _ = _ensure_gitignore_entries(
         root / ".gitignore",
-        list(spec["gitignore_entries"]),
+        gitignore_entries,
     )
 
-    for rel_file in spec["required_files"]:
+    for rel_file in required_files:
         if rel_file == ".gitignore":
             if gitignore_created:
                 created_files.append(".gitignore")
@@ -371,18 +399,19 @@ def verify_project_scaffold(  # ---- 4
     data = load_layout_profiles(layout_file)
     spec = get_layout_value(data, profile=profile)
     root = Path(target_dir).resolve()
+    required_files, gitignore_entries = _resolve_effective_requirements(spec, root)
 
     missing = [
         f"dir:{rel_dir}" for rel_dir in spec["directories"] if not (root / rel_dir).is_dir()
     ]
     missing.extend(
-        f"file:{rel_file}" for rel_file in spec["required_files"] if not (root / rel_file).is_file()
+        f"file:{rel_file}" for rel_file in required_files if not (root / rel_file).is_file()
     )
 
     _, _, existing_lines = _read_gitignore_lines(root / ".gitignore")
     missing.extend(
         f"gitignore:{entry}"
-        for entry in spec["gitignore_entries"]
+        for entry in gitignore_entries
         if not (existing_lines & _gitignore_entry_equivalents(entry))
     )
 

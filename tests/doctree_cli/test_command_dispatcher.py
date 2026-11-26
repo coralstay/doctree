@@ -709,6 +709,76 @@ def test_default_local_content_dirs_and_audit_all_branches_and_main_entrypoint(t
         assert exc_info.value.code == 0
 
 
+def test_audit_track_manifest_and_ir(tmp_path, capsys):
+    """`doctree audit --track`이 트랙 매니페스트, 스캐폴드 및 content_data IR 무결성을 통합 감사함을 검증한다."""
+    from doctree.runtime_env.project_scaffolder import scaffold_project
+
+    snaps_dir = tmp_path / "snaps"
+    snaps_dir.mkdir()
+    vt_cache = tmp_path / ".vt.json"
+    ok_proj = tmp_path / "ok_track"
+    scaffold_project("handcrafted", ok_proj)
+    (ok_proj / ".doctree-track.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "track": "handcrafted-python", "target_lang": "python"}, allow_unicode=True),
+        encoding="utf-8",
+    )
+    ok_ir = ok_proj / "content_data" / "BookOk"
+    ok_ir.mkdir(parents=True)
+    (ok_ir / "chap01.txt").write_text(
+        "title: OK\n=== CONCEPT ===\nvalid concept\n=== TARGET_CODE ===\nx = 1\n",
+        encoding="utf-8",
+    )
+
+    bad_proj = tmp_path / "bad_track"
+    (bad_proj / "content_data" / "BookBad").mkdir(parents=True)
+    (bad_proj / ".doctree-track.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "track": "handcrafted-broken", "target_lang": "python"}, allow_unicode=True),
+        encoding="utf-8",
+    )
+    (bad_proj / "content_data" / "BookBad" / "chap01.txt").write_text(
+        "title: Bad\n=== CONCEPT ===\nbroken\n=== TARGET_CODE ===\ndef broken(:\n",
+        encoding="utf-8",
+    )
+
+    plain_file = (tmp_path / "plain_dir") / "note.txt"
+    plain_file.parent.mkdir()
+    plain_file.write_text("note", encoding="utf-8")
+
+    code_track_ok = cli.main([
+        "audit",
+        str(ok_proj / "contents"),
+        str(ok_proj),
+        str(plain_file),
+        "--snapshots-dir", str(snaps_dir),
+        "--vt-cache", str(vt_cache),
+        "--track",
+        "--strict",
+    ])
+    assert code_track_ok == 0
+    assert "✅ 트랙 무결성 통과" in capsys.readouterr().out
+
+    code_track_bad = cli.main([
+        "audit",
+        str(bad_proj),
+        "--snapshots-dir", str(snaps_dir),
+        "--vt-cache", str(vt_cache),
+        "--track",
+        "--strict",
+    ])
+    assert code_track_bad == 1
+    assert "❌ 트랙 점검 실패" in capsys.readouterr().out
+
+    scaffold_project("handcrafted", bad_proj)
+    code_track_nonstrict = cli.main([
+        "audit",
+        str(bad_proj),
+        "--snapshots-dir", str(snaps_dir),
+        "--vt-cache", str(vt_cache),
+        "--track",
+    ])
+    assert code_track_nonstrict == 0
+
+
 @pytest.mark.integration
 def test_integration_multi_day_drive_snapshot_classification_and_linter_pipeline(tmp_path):
     """[Integration] 실제 config/category_tree.yaml(16개 대분야·55개 세부분야)과 다중 모듈(스냅샷 추적·분류·중복/파일명 린터·트리 렌더러)의 다일차(Day 1 → Day 2) 통합 파이프라인을 검증한다."""

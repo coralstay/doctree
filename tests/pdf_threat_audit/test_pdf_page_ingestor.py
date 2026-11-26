@@ -422,4 +422,19 @@ def test_zlib_decompression_cap_java_syntax_and_verification_metamorphic(tmp_pat
     assert "128" in rec_warn.missing_tokens
 
 
+def test_verify_content_data_legacy_md_fallback_and_missing_ir(tmp_path: Path) -> None:
+    """verify_content_data는 `.txt` 부재 시 레거시 `*-Npage.md`로 폴백하고 둘 다 없으면 FAIL을 기록한다."""
+    pdf_path = _build_multi_page_pdf(tmp_path / "LegacyBook.pdf")
+    parsed = parse_pdf_to_content_data(pdf_path, output_dir=tmp_path / "out")
+
+    page1_txt = parsed.output_dir / "LegacyBook-1page.txt"
+    page1_md = parsed.output_dir / "LegacyBook-1page.md"
+    page1_txt.rename(page1_md)
+    (parsed.output_dir / "LegacyBook-2page.txt").unlink()
+
+    verified = verify_content_data(pdf_path, parsed.output_dir)
+    assert verified.pages[0].status == "PASS"
+    assert verified.pages[1].status == "WARN"
+
+
 

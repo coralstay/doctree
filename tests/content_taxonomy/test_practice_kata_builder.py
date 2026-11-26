@@ -29,6 +29,7 @@ from doctree.content_taxonomy.practice_kata_builder import (
     _read_safe_markdown_file,
     _slugify,
     build_practice_katas,
+    build_practice_katas_from_items,
     resolve_language_extension,
     verify_practice_katas,
 )
@@ -340,5 +341,82 @@ def test_extract_markdown_highlights_metamorphic_and_atomic_write_fault_preserva
     assert main_py.read_text(encoding="utf-8") == "# preserved user kata\n"
     assert readme_md.read_bytes() == original_readme
     assert not list(kata_dir.glob(".*.tmp"))
+
+
+def test_build_practice_katas_from_ir_items_and_track_manifest(tmp_path: Path) -> None:
+    """`.doctree-track.yaml` 언어 추론, TypeScript 지원 및 IR 항목 직접 Kata 빌드를 검증한다."""
+    assert _parse_page_number("p.30") == 30
+
+    proj_ts = tmp_path / "handcrafted-ts"
+    c_dir = proj_ts / "content_data" / "TsBook"
+    c_dir.mkdir(parents=True)
+    (proj_ts / ".doctree-track.yaml").write_text(
+        "schema_version: 1\ntrack: handcrafted-ts\ntarget_lang: typescript\n",
+        encoding="utf-8",
+    )
+    assert resolve_language_extension(c_dir) == "ts"
+
+    # 지원 언어 외(rust) 매니페스트는 경로 규칙/기본값('py')으로 폴백한다.
+    proj_rust = tmp_path / "other-proj"
+    rust_c = proj_rust / "content_data" / "RustBook"
+    rust_c.mkdir(parents=True)
+    (proj_rust / ".doctree-track.yaml").write_text(
+        "schema_version: 1\ntrack: rust\ntarget_lang: rust\n",
+        encoding="utf-8",
+    )
+    assert resolve_language_extension(rust_c) == "py"
+
+    with pytest.raises(ClassificationError, match="비어 있습니다"):
+        build_practice_katas_from_items(c_dir, [])
+
+    items = [
+        {
+            "section_dir": "01_types",
+            "slug": "intro",
+            "title": "001. TS Intro",
+            "page": "p.12",
+            "concept": "타입스크립트 기초",
+            "target_code": "export const x: number = 1;",
+            "test_code": "console.log('ok');",
+            "expected_output": "ok",
+            "pitfalls": ["any 사용 지양"],
+        },
+        {
+            "section_dir": "02_sql",
+            "slug": "query",
+            "title": "002. SQL",
+            "lang": "sql",
+            "concept": "쿼리 기초",
+            "target_code": "SELECT 1;",
+        },
+    ]
+    res = build_practice_katas_from_items(c_dir, items, dot_bin="nonexistent_dot")
+    assert res.lang_ext == "ts" and res.chapters_count == 2 and res.katas_count == 2
+    assert (res.kata_dirs[0] / "main.ts").is_file()
+    assert (res.kata_dirs[1] / "main.sql").is_file()
+    assert "any 사용 지양" in (res.kata_dirs[0] / "PITFALLS.md").read_text(encoding="utf-8")
+
+    # CLI `doctree practice` on IR `.txt` directories (nested content_data/<book> & flat content_data/*.txt)
+    ir_proj = tmp_path / "ir_cli_proj"
+    ir_book = ir_proj / "content_data" / "BookTxt"
+    ir_book.mkdir(parents=True)
+    (ir_book / "chap01.txt").write_text(
+        "section_dir: 01_ch\nslug: basics\ntitle: 001. Basics\n=== CONCEPT ===\ntxt IR basics\n"
+        "=== TARGET_CODE ===\nx = 42\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["practice", str(ir_proj), "--dot-bin", "nonexistent_dot"]) == 0
+    assert any((ir_proj / "practice" / "BookTxt").rglob("main.py"))
+
+    flat_proj = tmp_path / "ir_flat_proj"
+    flat_cd = flat_proj / "content_data"
+    flat_cd.mkdir(parents=True)
+    (flat_cd / "chap01.txt").write_text(
+        "section_dir: 01_flat\nslug: intro\ntitle: 001. Flat\n=== CONCEPT ===\nflat txt dir\n"
+        "=== TARGET_CODE ===\ny = 9\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["practice", str(flat_proj), "--dot-bin", "nonexistent_dot"]) == 0
+    assert any((flat_proj / "practice" / "content_data").rglob("main.py"))
 
 

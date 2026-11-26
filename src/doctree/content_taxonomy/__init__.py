@@ -31,6 +31,7 @@ _EXPORTS = MappingProxyType({  # ---- 1
     "SUPPORTED_LANG_MAP": "practice_kata_builder",
     "backfill_practice_pitfalls": "practice_kata_builder",
     "build_practice_katas": "practice_kata_builder",
+    "build_practice_katas_from_items": "practice_kata_builder",
     "resolve_language_extension": "practice_kata_builder",
     "verify_practice_katas": "practice_kata_builder",
     "SNIPPET_EXT_LANG_MAP": "snippet_registry",

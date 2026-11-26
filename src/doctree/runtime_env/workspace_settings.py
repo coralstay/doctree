@@ -112,7 +112,7 @@ def format_record_path(record: Mapping[str, Any]) -> str:
     """레코드의 folder_path와 name을 결합하여 정규화된 '폴더/파일명' 또는 '파일명'을 반환한다."""
     raw_folder = normalize_nfc(record.get("folder_path")).strip()
     folder = raw_folder.strip("/") if raw_folder.replace("/", "").strip() else ""
-    name = normalize_nfc(record.get("name"))
+    name = normalize_nfc(record.get("name")).lstrip("/")
     return f"{folder}/{name}" if folder else name
 
 

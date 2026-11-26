@@ -186,3 +186,47 @@ def test_property_fuzz_gitignore_equivalents_and_render_scaffold_file(
     assert rendered.startswith(f"# {project_name}\n")
     assert f"(`{profile}` 프로필)" in rendered
 
+
+def test_scaffold_and_verify_respects_doctree_track_manifest(tmp_path: Path) -> None:
+    """`.doctree-track.yaml`의 docs_in_readme, cli_entrypoint, gitignore_entries 오버라이드를 반영한다."""
+    proj = tmp_path / "handcrafted-python"
+    proj.mkdir()
+    (proj / ".doctree-track.yaml").write_text(
+        "schema_version: 1\n"
+        "track: python\n"
+        "target_lang: python\n"
+        "cli_entrypoint: scripts/hc\n"
+        "docs_in_readme: true\n"
+        "gitignore_entries:\n"
+        "  - /practice/*/\n",
+        encoding="utf-8",
+    )
+
+    res = scaffold_project("handcrafted", proj)
+    assert "README.md" in res.created_files
+    assert "scripts/hc" in res.created_files
+    assert "PROJECT_STRUCTURE.md" not in res.created_files
+    assert "PRACTICE_GUIDE.md" not in res.created_files
+    assert "scripts/run.sh" not in res.created_files
+    assert (proj / "README.md").is_file()
+    assert (proj / "scripts" / "hc").is_file()
+    assert "/practice/*/" in (proj / ".gitignore").read_text(encoding="utf-8")
+
+    ok, missing = verify_project_scaffold("handcrafted", proj)
+    assert ok is True
+    assert missing == ()
+
+    # docs_in_readme=false & cli_entrypoint 미지정 트랙은 기본 필수 파일 + 추가 gitignore를 검사한다.
+    vanilla = tmp_path / "vanilla-track"
+    vanilla.mkdir()
+    (vanilla / ".doctree-track.yaml").write_text(
+        "schema_version: 1\ntrack: custom\ntarget_lang: sql\ngitignore_entries:\n  - /tmp_custom/\n",
+        encoding="utf-8",
+    )
+    scaffold_project("handcrafted", vanilla)
+    ok_vanilla, missing_vanilla = verify_project_scaffold("handcrafted", vanilla)
+    assert ok_vanilla is True
+    assert missing_vanilla == ()
+    assert (vanilla / "PROJECT_STRUCTURE.md").is_file()
+    assert (vanilla / "scripts" / "run.sh").is_file()
+

@@ -13,9 +13,10 @@ from __future__ import annotations
 import argparse
 import functools
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from doctree import __version__
 from doctree.content_taxonomy.category_classifier import (
@@ -27,6 +28,7 @@ from doctree.content_taxonomy.duplicate_and_naming_linter import run_checks
 from doctree.content_taxonomy.practice_kata_builder import (
     backfill_practice_pitfalls,
     build_practice_katas,
+    build_practice_katas_from_items,
     verify_practice_katas,
 )
 from doctree.content_taxonomy.snippet_registry import (
@@ -41,6 +43,12 @@ from doctree.doctree_cli.terminal_tree_renderer import (
     format_classification_summary,
     format_local_audit_reasons,
     print_account_dashboard,
+)
+from doctree.drive_sync.contents_organizer import (
+    apply_contents_relocation,
+    format_relocation_plan,
+    plan_contents_relocation,
+    resolve_project_dir,
 )
 from doctree.drive_sync.drive_pdf_fetcher import DriveListError, GoogleDriveManager
 from doctree.drive_sync.snapshot_diff_tracker import (
@@ -59,6 +67,20 @@ from doctree.drive_sync.workspace_sync_engine import (
 )
 from doctree.pdf_threat_audit.pdf_page_ingestor import parse_pdf_to_content_data
 from doctree.pdf_threat_audit.threat_intel_client import audit_drive_records, audit_local_pdfs
+from doctree.pipeline.book_structurer import build_book_content_data
+from doctree.pipeline.section_ir import discover_data_files, load_book_items, migrate_data_directory
+from doctree.pipeline.two_stage_vlm import TwoStagePageOptions, run_two_stage_book
+from doctree.pipeline.verify_rules import validate_ir_items
+from doctree.pipeline.vision_ocr import (
+    DEFAULT_OCR_SCALE,
+    OcrRunOptions,
+    OcrSearchOptions,
+    export_ocr_markdown,
+    format_ocr_status_report,
+    get_ocr_status,
+    run_vision_ocr,
+    search_ocr_text,
+)
 from doctree.runtime_env.boundary_errors import (
     AUTH_MISSING_MESSAGE,
     SNAPSHOT_PRESERVED_NOTICE,
@@ -78,6 +100,7 @@ from doctree.runtime_env.layout_profile_store import (
     set_layout_field,
 )
 from doctree.runtime_env.project_scaffolder import scaffold_project, verify_project_scaffold
+from doctree.runtime_env.track_manifest import load_track_manifest
 from doctree.runtime_env.workspace_settings import (
     CATEGORY_TREE_FILE,
     CONTENT_CATEGORY_MAP_FILE,
@@ -90,6 +113,7 @@ from doctree.runtime_env.workspace_settings import (
     VT_CACHE_FILE,
     WORKSPACE_DIR,
     discover_local_pdfs,
+    normalize_nfc,
 )
 
 __all__ = [
@@ -278,6 +302,37 @@ def cmd_update(args: argparse.Namespace) -> int:  # ---- 8
     return 0
 
 
+def _run_track_audit(paths: Sequence[Path]) -> bool:
+    has_track_failure = False
+    seen_dirs: set[Path] = set()
+    for raw_path in paths:
+        cand = raw_path if raw_path.is_dir() else raw_path.parent
+        proj_dir = cand.parent if cand.name == "contents" else cand
+        if proj_dir in seen_dirs:
+            continue
+        seen_dirs.add(proj_dir)
+        track = load_track_manifest(proj_dir)
+        if track is None:
+            continue
+        ok_scaf, missing_scaf = verify_project_scaffold("handcrafted", proj_dir)
+        _, total_items, ir_errors = _validate_project_ir_dirs(proj_dir, None, None)
+        if not ok_scaf or ir_errors:
+            has_track_failure = True
+            console.print(
+                f"❌ 트랙 점검 실패 ({track.track}): 스캐폴드 누락 {len(missing_scaf)}건 · IR 오류 {len(ir_errors)}건",
+                style="red",
+                markup=False,
+                soft_wrap=True,
+            )
+        else:
+            console.print(
+                f"✅ 트랙 무결성 통과 ({track.track}, lang={track.target_lang}, IR 항목 {total_items}개)",
+                markup=False,
+                soft_wrap=True,
+            )
+    return has_track_failure
+
+
 @_boundary_guarded(BoundaryKind.FILESYSTEM)
 def cmd_audit(args: argparse.Namespace) -> int:  # ---- 11
     """드라이브 스냅샷(SHA-256) 및 로컬 contents/*.pdf 보안·무결성 점검을 수행한다."""
@@ -315,7 +370,8 @@ def cmd_audit(args: argparse.Namespace) -> int:  # ---- 11
             soft_wrap=True,
         )
 
-    if args.strict and (vt_flagged or local_flagged):
+    track_failed = _run_track_audit(roots) if args.track else False
+    if args.strict and (vt_flagged or local_flagged or track_failed):
         return 1
     return 0
 
@@ -413,6 +469,71 @@ def cmd_pull(args: argparse.Namespace) -> int:  # ---- 14
     return 0
 
 
+@_boundary_guarded(BoundaryKind.FILESYSTEM)
+def cmd_organize(args: argparse.Namespace) -> int:
+    """contents/ 바로 아래 놓인 PDF를 contents/<도서명>/<도서명>.pdf 구조로 정리한다."""
+    ws_dir = Path(args.workspace_dir or WORKSPACE_DIR)
+    if args.apply:
+        cache_file = Path(args.cache_file or LOCAL_CONTENTS_CACHE_FILE)
+        plan = apply_contents_relocation(args.project, workspace_dir=ws_dir, cache_path=cache_file)
+    else:
+        plan = plan_contents_relocation(args.project, workspace_dir=ws_dir)
+    report = format_relocation_plan(plan, applied=args.apply)
+    console.print(report, markup=False, highlight=False, soft_wrap=True, end="")
+    return 0
+
+
+def _print_ocr_status(proj_dir: Path, book_query: str | None) -> int:
+    statuses = get_ocr_status(proj_dir, book_query=book_query)
+    report = format_ocr_status_report(proj_dir.name, statuses)
+    console.print(report, markup=False, highlight=False, soft_wrap=True, end="")
+    return 0
+
+
+def _print_ocr_search(proj_dir: Path, book_query: str, keyword: str) -> int:
+    hits = search_ocr_text(proj_dir, book_query, keyword, options=OcrSearchOptions())
+    console.print(f"🔎 검색 '{keyword}' 일치 {len(hits)}건", markup=False, soft_wrap=True)
+    for hit in hits:
+        console.print(f"  p.{hit.page}:{hit.line} | {hit.matched_text}", markup=False, soft_wrap=True)
+    return 0
+
+
+def _run_ocr_export(proj_dir: Path, book_query: str, output_file: Path | None) -> int:
+    out_md = export_ocr_markdown(proj_dir, book_query, output_file=output_file)
+    console.print(f"📝 전체 마크다운 내보내기 완료: {out_md}", markup=False, soft_wrap=True)
+    return 0
+
+
+@_boundary_guarded(BoundaryKind.FILESYSTEM)
+def cmd_ocr(args: argparse.Namespace) -> int:
+    """대상 프로젝트의 도서 PDF에 Apple Vision OCR을 실행하거나 현황·검색·내보내기를 수행한다."""
+    ws_dir = Path(args.workspace_dir or WORKSPACE_DIR)
+    proj_dir = resolve_project_dir(args.project, workspace_dir=ws_dir)
+    if args.status:
+        return _print_ocr_status(proj_dir, args.book)
+    if not args.book:
+        raise ClassificationError("대상 도서 검색어를 지정하거나 --status 를 사용하세요.")
+    if args.search is not None:
+        return _print_ocr_search(proj_dir, args.book, args.search)
+    if args.export_md:
+        return _run_ocr_export(proj_dir, args.book, args.output)
+    opts = OcrRunOptions(
+        start=args.start,
+        end=args.end,
+        mode=args.mode,
+        force=args.force,
+        scale=args.scale,
+        workers=args.workers,
+    )
+    res = run_vision_ocr(proj_dir, args.book, options=opts)
+    console.print(
+        f"✅ OCR 완료: {res.book_rel} ➔ {res.ocr_dir}",
+        markup=False,
+        soft_wrap=True,
+    )
+    return 0
+
+
 @_boundary_guarded(BoundaryKind.TAXONOMY)
 def cmd_scaffold(args: argparse.Namespace) -> int:  # ---- 15
     """Step 2: 로컬 프로젝트를 지정한 레이아웃 프로필(handcrafted/toolchain) 구조로 강제 생성 및 보정한다."""
@@ -459,9 +580,114 @@ def _discover_parse_targets(target: Path) -> list[Path]:
     return pdfs
 
 
+def _discover_ir_book_dirs(target: Path) -> list[Path]:
+    base = target / "content_data" if (target / "content_data").is_dir() else target
+    if not base.is_dir():
+        return []
+    if discover_data_files(base) and not (base / "index.json").is_file():
+        return [base]
+    return sorted(
+        d for d in base.iterdir() if d.is_dir() and not (d / "index.json").is_file() and discover_data_files(d)
+    )
+
+
+def _validate_project_ir_dirs(
+    proj_dir: Path,
+    book_filter: str | None,
+    explicit_lang: str | None,
+) -> tuple[int, int, list[str]]:
+    track = load_track_manifest(proj_dir)
+    lang = (explicit_lang or (track.target_lang if track else "python")).lower()
+    lowered = normalize_nfc(book_filter).lower() if book_filter else ""
+    dirs = [
+        d
+        for d in _discover_ir_book_dirs(proj_dir)
+        if not lowered or lowered in normalize_nfc(d.name).lower()
+    ]
+    total_items = 0
+    error_lines: list[str] = []
+    for book_dir in dirs:
+        items = load_book_items(book_dir)
+        total_items += len(items)
+        error_lines.extend(
+            f"[{book_dir.name}#{issue.index + 1} {issue.field}] {issue.message}"
+            for issue in validate_ir_items(items, target_lang=lang)
+        )
+    return len(dirs), total_items, error_lines
+
+
+@_boundary_guarded(BoundaryKind.FILESYSTEM)
+def cmd_vlm(args: argparse.Namespace) -> int:
+    """도서 `.ocr/` PNG+OCR에 대해 2단 분리 VLM(`.vlm.txt` -> `.md`) 정제를 실행한다."""
+    ws_dir = Path(args.workspace_dir or WORKSPACE_DIR)
+    proj_dir = resolve_project_dir(args.project, workspace_dir=ws_dir)
+    track = load_track_manifest(proj_dir)
+    lang = (args.lang or (track.target_lang if track else "python")).lower()
+    opts = TwoStagePageOptions(
+        target_lang=lang,
+        allow_self_correct=not args.no_self_correct,
+        allow_escalation=not args.no_escalation,
+    )
+    res = run_two_stage_book(proj_dir, args.book, options=opts, force=args.force)
+    console.print(
+        f"🧠 VLM 2단 정제 완료 ({res.book_rel}): 처리 {len(res.processed_pages)}p · "
+        f"합격 {len(res.passed_pages)}p · 실패 {len(res.failed_pages)}p · 스킵 {len(res.skipped_pages)}p",
+        markup=False,
+        soft_wrap=True,
+    )
+    return 1 if args.strict and res.failed_pages else 0
+
+
+@_boundary_guarded(BoundaryKind.TAXONOMY)
+def cmd_validate(args: argparse.Namespace) -> int:
+    """프로젝트 `content_data/` 섹션 IR 또는 레거시 모듈의 필수 스키마와 언어 구문을 검증한다."""
+    ws_dir = Path(args.workspace_dir or WORKSPACE_DIR)
+    proj_dir = resolve_project_dir(args.project, workspace_dir=ws_dir)
+    book_count, total_items, errors = _validate_project_ir_dirs(proj_dir, args.book, args.lang)
+    if book_count == 0:
+        raise ClassificationError(f"검증할 content_data 도서 디렉터리를 찾을 수 없습니다: {proj_dir}")
+    if errors:
+        for line in errors[:20]:
+            console.print(f"❌ {line}", style="red", markup=False, soft_wrap=True)
+        console.print(f"⚠️ 총 검증 오류 {len(errors)}건 (도서 {book_count}권 · 항목 {total_items}개)", markup=False, soft_wrap=True)
+        return 1
+    console.print(f"✅ IR 스키마/구문 검증 통과: {proj_dir.name} (도서 {book_count}권 · 항목 {total_items}개)", markup=False, soft_wrap=True)
+    return 0
+
+
+@_boundary_guarded(BoundaryKind.FILESYSTEM)
+def cmd_migrate(args: argparse.Namespace) -> int:
+    """레거시 `.py` 데이터 모듈(`ITEMS`/`ITEM`/`ENGINE`/`SECTIONS`)을 섹션형 `.txt` IR로 일괄 변환한다."""
+    report = migrate_data_directory(args.source, args.output_dir, overwrite=args.overwrite)
+    console.print(
+        f"🔄 IR 마이그레이션 완료: 변환 {len(report.converted_files)}개 · "
+        f"건너뜀 {len(report.skipped_files)}개 · 항목 {report.total_items}개 ➔ {report.target_dir}",
+        markup=False,
+        soft_wrap=True,
+    )
+    return 0
+
+
 @_boundary_guarded(BoundaryKind.TAXONOMY)
 def cmd_parse(args: argparse.Namespace) -> int:  # ---- 16
-    """Step 3: PDF를 페이지별 마크다운·크롭 PNG·Graphviz DOT SVG로 파싱하고 원본 동일성을 검증한다."""
+    """Step 3: `.ocr` 페이지 -> 섹션 `.txt` IR 구조화(`--book`) 또는 레거시 PDF 페이지 파싱을 수행한다."""
+    if args.book:
+        res = build_book_content_data(
+            args.target,
+            args.book,
+            start=args.start,
+            end=args.end,
+            target_lang=args.lang,
+            force=args.force,
+        )
+        console.print(
+            f"📄 IR 구조 파싱 완료: {res.book_rel} (작성 {res.files_written}개 · 총 {res.total_items}항목 · "
+            f"recall={res.inclusion.token_recall:.3f} ➔ {res.output_dir})",
+            markup=False,
+            soft_wrap=True,
+        )
+        return 1 if args.strict and not res.inclusion.passed else 0
+
     pdfs = _discover_parse_targets(Path(args.target))
     has_warnings = False
     for pdf_path in pdfs:
@@ -491,22 +717,39 @@ def _discover_practice_content_dirs(target: Path) -> list[Path]:
     return sorted(idx.parent for idx in base.rglob("index.json")) if base.is_dir() else []
 
 
+def _print_practice_result(res: Any) -> None:
+    console.print(
+        f"🎯 실습(Kata) 생성 완료: {res.content_name} (장 {res.chapters_count}개 · "
+        f"과제 {res.katas_count}개 · 언어 .{res.lang_ext} ➔ {res.practice_content_dir})",
+        markup=False,
+        soft_wrap=True,
+    )
+
+
 def _run_practice_generation(args: argparse.Namespace) -> None:
     target = Path(args.target)
     content_dirs = _discover_practice_content_dirs(target)
     for cdir in content_dirs:
-        res = build_practice_katas(
-            cdir,
-            practice_root=args.practice_dir,
-            lang=args.lang,
-            overwrite=args.overwrite,
-            dot_bin=args.dot_bin,
+        _print_practice_result(
+            build_practice_katas(
+                cdir,
+                practice_root=args.practice_dir,
+                lang=args.lang,
+                overwrite=args.overwrite,
+                dot_bin=args.dot_bin,
+            )
         )
-        console.print(
-            f"🎯 실습(Kata) 생성 완료: {res.content_name} (장 {res.chapters_count}개 · "
-            f"과제 {res.katas_count}개 · 언어 .{res.lang_ext} ➔ {res.practice_content_dir})",
-            markup=False,
-            soft_wrap=True,
+    ir_dirs = _discover_ir_book_dirs(target)
+    for idir in ir_dirs:
+        _print_practice_result(
+            build_practice_katas_from_items(
+                idir,
+                load_book_items(idir),
+                practice_root=args.practice_dir,
+                lang=args.lang,
+                overwrite=args.overwrite,
+                dot_bin=args.dot_bin,
+            )
         )
     practice_target = Path(args.practice_dir) if args.practice_dir else target
     backfilled = backfill_practice_pitfalls(
@@ -520,7 +763,7 @@ def _run_practice_generation(args: argparse.Namespace) -> None:
             markup=False,
             soft_wrap=True,
         )
-    if not content_dirs and not backfilled:
+    if not content_dirs and not ir_dirs and not backfilled:
         raise ClassificationError(
             f"실습을 생성할 content_data 도서 디렉터리(index.json 포함)를 찾을 수 없습니다: {target}"
         )
@@ -635,6 +878,11 @@ _ROOT_EPILOG = """\
   [Step 1] 도서 동기화 및 다운로드 (sync / pull)
     doctree sync [--workspace-dir DIR]                 # 드라이브 스냅샷 ⟷ 로컬 */contents/*.pdf 3-Way 정합성 대조
     doctree pull <QUERY> <PROJECT>                     # 파일 ID·해시·제목 키워드로 로컬 <PROJECT>/contents/에 다운로드
+    doctree organize <PROJECT> [--apply]               # contents/*.pdf 를 contents/<도서명>/<도서명>.pdf 로 폴더 정리
+    doctree ocr <PROJECT> [BOOK] [--status|--search]   # Apple Vision OCR 실행 · 진행 현황 집계 · 검색 · 마크다운 내보내기
+    doctree vlm <PROJECT> <BOOK> [--force]             # Stage 1-B(.vlm.txt) ➔ Stage 2(.md) 2단 VLM 정제
+    doctree validate <PROJECT> [BOOK] [--lang ...]     # content_data/*.txt IR 스키마 · 언어 구문 무결성 검증
+    doctree migrate <SOURCE_DIR> [--output-dir DIR]    # 레거시 .py 모듈 ➔ 통합 섹션형 .txt IR 일괄 마이그레이션
 
   [Step 2] 프로젝트 표준 구조 강제 (scaffold)
     doctree scaffold handcrafted <PATH>                # contents/, content_data/, practice/, scripts/*.sh, .gitignore 생성
@@ -822,6 +1070,7 @@ def _register_core_subparsers(
     p_audit.add_argument("--vt-api-key", type=str, default=None, help="VirusTotal API 키 (기본: 환경변수 VIRUSTOTAL_API_KEY)")
     p_audit.add_argument("--vt-cache", type=Path, default=None, help="VirusTotal SHA-256 결과 캐시 파일 경로")
     p_audit.add_argument("--strict", action="store_true", help="위협/손상 파일 발견 시 종료 코드 1 반환")
+    p_audit.add_argument("--track", action="store_true", help="대상 경로의 .doctree-track.yaml 스캐폴드·IR 검증도 함께 수행")
     p_audit.set_defaults(func=cmd_audit)
 
     return {
@@ -1012,6 +1261,11 @@ def _register_pipeline_subparsers(  # ---- 19
         formatter_class=DoctreeHelpFormatter,
     )
     p_parse.add_argument("target", type=Path, help="파싱할 PDF 파일 또는 프로젝트 디렉토리 경로")
+    p_parse.add_argument("--book", default=None, help="지정 시 .ocr/<도서>/ 전사 페이지를 섹션 .txt IR로 구조화")
+    p_parse.add_argument("--start", type=int, default=1, help="--book 모드 시작 페이지 (기본 1)")
+    p_parse.add_argument("--end", type=int, default=0, help="--book 모드 종료 페이지 (0=끝까지)")
+    p_parse.add_argument("--lang", default=None, help="--book 모드 대상 언어 강제 지정 (예: python, cpp, sql)")
+    p_parse.add_argument("--force", action="store_true", help="--book 모드 기존 .txt IR 덮어쓰기")
     p_parse.add_argument("--output-dir", type=Path, default=None, help="중간 결과물 출력 디렉토리 (기본: <프로젝트>/content_data/<도서명>)")
     p_parse.add_argument("--verify", action="store_true", help="원본 PDF ⟷ content_data/ 5대 동일성 기계 검증 수행")
     p_parse.add_argument("--strict", action="store_true", help="검증 경고(WARN) 페이지 발생 시 종료 코드 1 반환")
@@ -1047,6 +1301,114 @@ def _register_pipeline_subparsers(  # ---- 19
         ("scaffold",): p_scaffold,
         ("parse",): p_parse,
         ("practice",): p_practice,
+    }
+
+
+def _register_ocr_and_organize_subparsers(
+    subparsers: argparse._SubParsersAction,
+) -> dict[tuple[str, ...], argparse.ArgumentParser]:
+    p_organize = subparsers.add_parser(
+        "organize",
+        help="contents/*.pdf를 contents/<도서명>/<도서명>.pdf 구조로 원자적 폴더 정리",
+        description=(
+            "[Step 1] 프로젝트 contents/ 바로 아래 놓인 PDF를 contents/<도서명>/<도서명>.pdf로 정리합니다.\n"
+            "기본값은 미리보기(dry-run)이며 --apply 지정 시에만 실제로 이동하고 해시 캐시를 갱신합니다."
+        ),
+        epilog=(
+            "사용 예시:\n"
+            "  doctree organize handcrafted-python\n"
+            "  doctree organize handcrafted-python --apply"
+        ),
+        formatter_class=DoctreeHelpFormatter,
+    )
+    p_organize.add_argument("project", help="정리할 프로젝트명 또는 경로 (예: handcrafted-python)")
+    p_organize.add_argument("--apply", action="store_true", help="미리보기 대신 실제로 파일 이동 및 캐시 갱신 실행")
+    p_organize.add_argument("--workspace-dir", type=Path, default=None, help="워크스페이스 루트 디렉터리")
+    p_organize.add_argument("--cache-file", type=Path, default=None, help="로컬 contents/ 해시 캐시 파일 경로")
+    p_organize.set_defaults(func=cmd_organize)
+
+    p_ocr = subparsers.add_parser(
+        "ocr",
+        help="Apple Vision 광학 OCR 실행 및 도서별 추출 현황·검색·마크다운 내보내기",
+        description=(
+            "[Step 1] macOS Apple Vision OCR(ocr_pdf.swift)로 도서 PDF 페이지를 추출하고\n"
+            "진행 현황 조회(--status), 키워드 검색(--search), 전체 마크다운 내보내기(--export-md)를 수행합니다."
+        ),
+        epilog=(
+            "사용 예시:\n"
+            "  doctree ocr handcrafted-python --status\n"
+            "  doctree ocr handcrafted-python 파이썬코볼 --start 1 --end 20\n"
+            "  doctree ocr handcrafted-python 파이썬코볼 --search BTree"
+        ),
+        formatter_class=DoctreeHelpFormatter,
+    )
+    p_ocr.add_argument("project", help="대상 프로젝트명 또는 경로")
+    p_ocr.add_argument("book", nargs="?", default=None, help="도서 검색어 (--status 시 생략하면 전체 도서 조회)")
+    p_ocr.add_argument("--status", action="store_true", help="도서별 OCR / VLM / MD 추출 진행 현황 출력")
+    p_ocr.add_argument("--start", type=int, default=None, help="OCR 시작 페이지 (1-based)")
+    p_ocr.add_argument("--end", type=int, default=None, help="OCR 종료 페이지 (포함)")
+    p_ocr.add_argument("--mode", choices=("ocr", "text", "both"), default="ocr", help="OCR 모드 (ocr | text | both)")
+    p_ocr.add_argument("--force", action="store_true", help="기존 OCR 결과를 무시하고 다시 추출")
+    p_ocr.add_argument("--scale", type=float, default=DEFAULT_OCR_SCALE, help="PDF 렌더링 배율 (기본 2.5)")
+    p_ocr.add_argument("--workers", type=int, default=None, help="병렬 워커 수")
+    p_ocr.add_argument("--search", default=None, help="추출 완료된 페이지에서 키워드 검색")
+    p_ocr.add_argument("--export-md", action="store_true", help="추출 페이지를 단일 <도서>_FULL.md로 내보내기")
+    p_ocr.add_argument("--output", type=Path, default=None, help="--export-md 저장 경로")
+    p_ocr.add_argument("--workspace-dir", type=Path, default=None, help="워크스페이스 루트 디렉터리")
+    p_ocr.set_defaults(func=cmd_ocr)
+
+    return {
+        ("organize",): p_organize,
+        ("ocr",): p_ocr,
+    }
+
+
+def _register_v2_pipeline_subparsers(
+    subparsers: argparse._SubParsersAction,
+) -> dict[tuple[str, ...], argparse.ArgumentParser]:
+    p_vlm = subparsers.add_parser(
+        "vlm",
+        help="2단 VLM 정제 파이프라인(.ocr.txt -> .vlm.txt -> .md) 실행",
+        description="[Stage 1-B/2] 도서 PNG+OCR에 대해 2단 VLM 정제·Lexical Diff·1회 역추적을 실행합니다.",
+        formatter_class=DoctreeHelpFormatter,
+    )
+    p_vlm.add_argument("project", help="대상 프로젝트명 또는 경로")
+    p_vlm.add_argument("book", help="도서 검색어")
+    p_vlm.add_argument("--lang", default=None, help="대상 코드 언어 강제 지정")
+    p_vlm.add_argument("--force", action="store_true", help="이미 완료된 페이지도 다시 실행")
+    p_vlm.add_argument("--no-self-correct", action="store_true", help="1회 자기교정 비활성화")
+    p_vlm.add_argument("--no-escalation", action="store_true", help="Stage 1-B 역추적 비활성화")
+    p_vlm.add_argument("--strict", action="store_true", help="실패 페이지 존재 시 종료 코드 1 반환")
+    p_vlm.add_argument("--workspace-dir", type=Path, default=None, help="워크스페이스 루트 디렉터리")
+    p_vlm.set_defaults(func=cmd_vlm)
+
+    p_validate = subparsers.add_parser(
+        "validate",
+        help="content_data/ 섹션 IR 및 레거시 모듈 스키마·언어 구문 일괄 검증",
+        description="[Stage 3] 프로젝트 content_data/ 항목들의 필수 스키마와 다언어 코드 구문을 검사합니다.",
+        formatter_class=DoctreeHelpFormatter,
+    )
+    p_validate.add_argument("project", help="대상 프로젝트명 또는 경로")
+    p_validate.add_argument("book", nargs="?", default=None, help="검증할 도서명 필터 (생략 시 전체 도서)")
+    p_validate.add_argument("--lang", default=None, help="대상 언어 강제 지정 (생략 시 .doctree-track.yaml)")
+    p_validate.add_argument("--workspace-dir", type=Path, default=None, help="워크스페이스 루트 디렉터리")
+    p_validate.set_defaults(func=cmd_validate)
+
+    p_migrate = subparsers.add_parser(
+        "migrate",
+        help="레거시 .py 데이터 모듈(ITEMS/ITEM/ENGINE/SECTIONS)을 통합 섹션 .txt IR로 변환",
+        description="[마이그레이션] 기존 레거시 .py 데이터 파일을 통합 섹션형 .txt IR 포맷으로 일괄 변환합니다.",
+        formatter_class=DoctreeHelpFormatter,
+    )
+    p_migrate.add_argument("source", type=Path, help="레거시 .py 모듈들이 있는 소스 디렉터리")
+    p_migrate.add_argument("--output-dir", type=Path, default=None, help="출력 디렉터리 (생략 시 원본과 같은 폴더)")
+    p_migrate.add_argument("--overwrite", action="store_true", help="기존 .txt 파일 덮어쓰기")
+    p_migrate.set_defaults(func=cmd_migrate)
+
+    return {
+        ("vlm",): p_vlm,
+        ("validate",): p_validate,
+        ("migrate",): p_migrate,
     }
 
 
@@ -1103,6 +1465,8 @@ def build_parser() -> argparse.ArgumentParser:  # ---- 20
     topic_parsers.update(_register_core_subparsers(subparsers))
     topic_parsers.update(_register_layout_subparsers(subparsers))
     topic_parsers.update(_register_pipeline_subparsers(subparsers))
+    topic_parsers.update(_register_ocr_and_organize_subparsers(subparsers))
+    topic_parsers.update(_register_v2_pipeline_subparsers(subparsers))
     topic_parsers.update(_register_snippet_subparser(subparsers))
 
     topic_parsers[("help",)].set_defaults(func=cmd_help, topic_parsers=topic_parsers)

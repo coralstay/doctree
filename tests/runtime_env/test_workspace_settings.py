@@ -232,6 +232,7 @@ class TestSelfDocumentingNamingAndSymmetry(unittest.TestCase):
                 "doctree_cli",
                 "drive_sync",
                 "pdf_threat_audit",
+                "pipeline",
                 "runtime_env",
             ],
         )
@@ -260,7 +261,9 @@ class TestSelfDocumentingNamingAndSymmetry(unittest.TestCase):
             "doctree.runtime_env.workspace_settings",
             "doctree.runtime_env.layout_profile_store",
             "doctree.runtime_env.project_scaffolder",
+            "doctree.runtime_env.track_manifest",
             "doctree.drive_sync",
+            "doctree.drive_sync.contents_organizer",
             "doctree.drive_sync.drive_pdf_fetcher",
             "doctree.drive_sync.snapshot_diff_tracker",
             "doctree.drive_sync.workspace_sync_engine",
@@ -273,6 +276,13 @@ class TestSelfDocumentingNamingAndSymmetry(unittest.TestCase):
             "doctree.pdf_threat_audit.pdf_byte_inspector",
             "doctree.pdf_threat_audit.pdf_page_ingestor",
             "doctree.pdf_threat_audit.threat_intel_client",
+            "doctree.pipeline",
+            "doctree.pipeline.book_structurer",
+            "doctree.pipeline.section_ir",
+            "doctree.pipeline.two_stage_vlm",
+            "doctree.pipeline.verify_rules",
+            "doctree.pipeline.vision_ocr",
+            "doctree.pipeline.vlm_prompts",
             "doctree.doctree_cli",
             "doctree.doctree_cli.command_dispatcher",
             "doctree.doctree_cli.terminal_tree_renderer",
@@ -307,7 +317,7 @@ class TestSelfDocumentingNamingAndSymmetry(unittest.TestCase):
                 "runtime_env",
                 f"runtime_env 모듈({py_file.name})이 상위 계층({node.module})을 참조함",
             )
-        if layer in {"drive_sync", "content_taxonomy", "pdf_threat_audit"}:
+        if layer in {"drive_sync", "content_taxonomy", "pdf_threat_audit", "pipeline"}:
             self.assertIn(
                 target_layer,
                 {layer, "runtime_env"},
