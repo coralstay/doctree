@@ -5,7 +5,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-11-29'
 # ---
 """doctree_cli 도메인: CLI 명령어 디스패처 및 터미널 트리 렌더러."""
 from __future__ import annotations
@@ -23,6 +23,9 @@ _EXPORTS = MappingProxyType({  # ---- 1
     "cmd_classify": "command_dispatcher",
     "cmd_help": "command_dispatcher",
     "cmd_layout": "command_dispatcher",
+    "cmd_migrate": "command_dispatcher",
+    "cmd_ocr": "command_dispatcher",
+    "cmd_organize": "command_dispatcher",
     "cmd_parse": "command_dispatcher",
     "cmd_practice": "command_dispatcher",
     "cmd_pull": "command_dispatcher",
@@ -31,6 +34,8 @@ _EXPORTS = MappingProxyType({  # ---- 1
     "cmd_status": "command_dispatcher",
     "cmd_sync": "command_dispatcher",
     "cmd_update": "command_dispatcher",
+    "cmd_validate": "command_dispatcher",
+    "cmd_vlm": "command_dispatcher",
     "main": "command_dispatcher",
     "now_kst": "command_dispatcher",
     "console": "terminal_tree_renderer",
