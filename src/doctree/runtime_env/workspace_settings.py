@@ -29,6 +29,7 @@ __all__ = [
     "GOOGLE_DRIVE_FOLDER_ID",
     "GOOGLE_SERVICE_ACCOUNT_FILE",
     "LOCAL_CONTENTS_CACHE_FILE",
+    "LOCAL_CORPUS_MAP_FILE",
     "PROJECT_LAYOUT_PROFILES_FILE",
     "SNAPSHOTS_DIR",
     "VIRUSTOTAL_API_KEY",
@@ -249,6 +250,7 @@ class WorkspaceSettings:  # ---- 9
     snapshots_dir: str
     category_tree_file: str
     content_category_map_file: str
+    local_corpus_map_file: str
     project_layout_profiles_file: str
     workspace_dir: Path
     virustotal_api_key: str
@@ -272,6 +274,10 @@ class WorkspaceSettings:  # ---- 9
             "DOCTREE_CONTENT_CATEGORY_MAP_FILE",
             str(root / "config" / "content_category_map.yaml"),
         )
+        local_corpus_map_file = source.get(
+            "DOCTREE_LOCAL_CORPUS_MAP_FILE",
+            str(root / "config" / "local_corpus_map.yaml"),
+        )
         project_layout_profiles_file = source.get(
             "DOCTREE_PROJECT_LAYOUT_PROFILES_FILE",
             str(root / "config" / "project_layout_profiles.yaml"),
@@ -285,6 +291,7 @@ class WorkspaceSettings:  # ---- 9
             snapshots_dir=snapshots_dir,
             category_tree_file=category_tree_file,
             content_category_map_file=content_category_map_file,
+            local_corpus_map_file=local_corpus_map_file,
             project_layout_profiles_file=project_layout_profiles_file,
             workspace_dir=Path(source.get("FREERIDE_WORKSPACE_DIR", str(root.parent))),
             virustotal_api_key=source.get("VIRUSTOTAL_API_KEY", ""),
@@ -305,6 +312,7 @@ GOOGLE_DRIVE_FOLDER_ID: str = _DEFAULT.google_drive_folder_id
 SNAPSHOTS_DIR: str = _DEFAULT.snapshots_dir
 CATEGORY_TREE_FILE: str = _DEFAULT.category_tree_file
 CONTENT_CATEGORY_MAP_FILE: str = _DEFAULT.content_category_map_file
+LOCAL_CORPUS_MAP_FILE: str = _DEFAULT.local_corpus_map_file
 PROJECT_LAYOUT_PROFILES_FILE: str = _DEFAULT.project_layout_profiles_file
 WORKSPACE_DIR: Path = _DEFAULT.workspace_dir
 VIRUSTOTAL_API_KEY: str = _DEFAULT.virustotal_api_key

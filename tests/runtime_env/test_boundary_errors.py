@@ -354,10 +354,10 @@ def test_boundary_8_live_repository_data_contract_configs_and_snapshots():
     if not assignments_yaml.is_file() or not any(snapshots_dir.glob("*.json")):
         pytest.skip("로컬 전용 데이터(config/content_category_map.yaml, snapshots/*.json)가 없음")
 
-    # 1) category_tree.yaml (16개 대분야 · 55개 세부분야) 및 content_category_map.yaml 로드 검증
+    # 1) category_tree.yaml (18개 대분야 · 81개 세부분야) 및 content_category_map.yaml 로드 검증
     catalog = load_catalog(categories_yaml, assignments_yaml)
-    assert len(catalog.categories) == 16
-    assert sum(len(c.subcategories) for c in catalog.categories) == 55
+    assert len(catalog.categories) == 18
+    assert sum(len(c.subcategories) for c in catalog.categories) == 81
     assert len(catalog.assignments) >= 232
 
     # 2) project_layout_profiles.yaml 스키마 검증 (handcrafted, toolchain 프로파일 정의)

@@ -806,7 +806,7 @@ def test_integration_multi_day_drive_snapshot_classification_and_linter_pipeline
     )
 
     catalog = load_catalog(real_categories, assignments_file)
-    assert len(catalog.categories) == 16
+    assert len(catalog.categories) == 18
 
     # Day 1 (2026-10-26): 최초 3권 스냅샷 기록
     day1_records = [

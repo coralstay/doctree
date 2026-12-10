@@ -19,6 +19,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from googleapiclient.http import HttpRequest, MediaIoBaseDownload
+
 from doctree.runtime_env.boundary_errors import (
     ClassificationError,
     DriveListError,
@@ -44,6 +46,7 @@ __all__ = [
     "load_local_contents_cache",
     "pull_drive_pdf_to_project",
     "resolve_drive_record_for_pull",
+    "sanitize_pdf_filename",
     "save_local_contents_cache",
     "scan_workspace_contents",
 ]
@@ -419,6 +422,11 @@ def _sanitize_pdf_filename(output_name: str | None, fallback_name: str) -> str: 
     return safe_stem if safe_stem.lower().endswith(".pdf") else f"{safe_stem}.pdf"
 
 
+def sanitize_pdf_filename(output_name: str | None, fallback_name: str) -> str:
+    """외부 모듈에서 재사용하는 정규화 PDF 파일명 생성 공개 진입점."""
+    return _sanitize_pdf_filename(output_name, fallback_name)
+
+
 def _parse_safe_path_segments(raw_path: str, error_label: str) -> tuple[str, ...]:  # ---- 5
     """슬래시(/)로 구분된 상대 경로 문자열의 모든 세그먼트가 안전한지 검증해 튜플로 반환한다."""
     norm = normalize_nfc(raw_path).strip().strip("/")
@@ -454,6 +462,42 @@ def _resolve_pull_target_dir(  # ---- 6
     return ws.joinpath(project_root, "contents", *inline_sub, *extra_sub)
 
 
+_DOWNLOAD_CHUNK_BYTES = 32 * 1024 * 1024
+
+
+def _verify_sha256_or_raise(actual_sha: str, expected_sha256: str) -> None:
+    if expected_sha256 and actual_sha != expected_sha256:  # ---- 8
+        raise DriveListError(
+            f"다운로드한 파일의 SHA-256 해시가 스냅샷과 일치하지 않습니다 ({actual_sha} != {expected_sha256})."
+        )
+
+
+def _stream_http_request_to_dest(
+    request: HttpRequest,
+    file_id: str,
+    dest_path: Path,
+    expected_sha256: str,
+) -> None:
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest_path.parent / f".{dest_path.name}.tmp"
+    try:
+        with tmp_path.open("wb") as fh:
+            downloader = MediaIoBaseDownload(fh, request, chunksize=_DOWNLOAD_CHUNK_BYTES)
+            done = False
+            while not done:
+                _, done = downloader.next_chunk(num_retries=3)
+    except Exception as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise DriveListError(f"구글 드라이브 파일 다운로드 실패 ({file_id}): {exc}") from exc
+
+    try:
+        _verify_sha256_or_raise(compute_sha256(tmp_path), expected_sha256)
+    except DriveListError:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    tmp_path.replace(dest_path)
+
+
 def pull_drive_pdf_to_project(  # ---- 7
     drive: Any,
     records: Iterable[Record],
@@ -483,20 +527,16 @@ def pull_drive_pdf_to_project(  # ---- 7
 
     if not getattr(drive, "service", None):
         raise DriveListError("구글 드라이브 서비스가 활성화되지 않았습니다 (자격 증명 파일 확인 필요).")
-    try:
-        raw_bytes = drive.service.files().get_media(fileId=file_id).execute()
-        data = bytes(raw_bytes)
-    except Exception as exc:
-        raise DriveListError(f"구글 드라이브 파일 다운로드 실패 ({file_id}): {exc}") from exc
-
-    if expected_sha256:
-        actual_sha = hashlib.sha256(data).hexdigest()
-        if actual_sha != expected_sha256:  # ---- 8
-            raise DriveListError(
-                f"다운로드한 파일의 SHA-256 해시가 스냅샷과 일치하지 않습니다 ({actual_sha} != {expected_sha256})."
-            )
-
-    atomic_write_bytes(dest_path, data)
+    request = drive.service.files().get_media(fileId=file_id)
+    if isinstance(request, HttpRequest):
+        _stream_http_request_to_dest(request, file_id, dest_path, expected_sha256)
+    else:
+        try:
+            data = bytes(request.execute())
+        except Exception as exc:
+            raise DriveListError(f"구글 드라이브 파일 다운로드 실패 ({file_id}): {exc}") from exc
+        _verify_sha256_or_raise(hashlib.sha256(data).hexdigest(), expected_sha256)
+        atomic_write_bytes(dest_path, data)
 
     if cache_path:
         scan_workspace_contents(ws, cache_path=cache_path)

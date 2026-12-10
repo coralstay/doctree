@@ -32,13 +32,15 @@ __all__ = [
 if TYPE_CHECKING:
     from doctree.pdf_threat_audit.threat_intel_client import VtVerdict
 
+_PDF_NAME_TERMINATOR: Final[bytes] = rb"(?=[\x00\t\n\x0c\r ()<>\[\]{}/%]|\Z)"
+
 DANGEROUS_PDF_TAGS: Final[tuple[tuple[re.Pattern[bytes], str], ...]] = (  # ---- 1
-    (re.compile(rb"/JavaScript(?![A-Za-z0-9_])"), "/JavaScript"),
-    (re.compile(rb"/S\s*/JS(?![A-Za-z0-9_])"), "/JS"),
-    (re.compile(rb"/Launch(?![A-Za-z0-9_])"), "/Launch"),
-    (re.compile(rb"/EmbeddedFiles(?![A-Za-z0-9_])"), "/EmbeddedFiles"),
-    (re.compile(rb"/RichMedia(?![A-Za-z0-9_])"), "/RichMedia"),
-    (re.compile(rb"/XFA(?![A-Za-z0-9_])"), "/XFA"),
+    (re.compile(rb"/JavaScript" + _PDF_NAME_TERMINATOR), "/JavaScript"),
+    (re.compile(rb"/S\s*/JS" + _PDF_NAME_TERMINATOR), "/JS"),
+    (re.compile(rb"/Launch" + _PDF_NAME_TERMINATOR), "/Launch"),
+    (re.compile(rb"/EmbeddedFiles" + _PDF_NAME_TERMINATOR), "/EmbeddedFiles"),
+    (re.compile(rb"/RichMedia" + _PDF_NAME_TERMINATOR), "/RichMedia"),
+    (re.compile(rb"/XFA" + _PDF_NAME_TERMINATOR), "/XFA"),
 )
 
 

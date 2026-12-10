@@ -1,21 +1,27 @@
 # ---
 # title: contents_organizer
-# description: contents/ 바로 아래 놓인 PDF를 contents/<파일명>/<파일명>.pdf로 원자적 이동(organize)
+# description: contents/ 하위 PDF를 contents/<파일명>/<파일명>.pdf 평탄 구조로 원자적 이동(organize)
 # authors: [coralstay]
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-18'
-# updated_date: '2026-11-18'
+# updated_date: '2026-12-04'
 # ---
-"""로컬 프로젝트 `contents/` 바로 아래 놓인 PDF를 `contents/<도서명>/<도서명>.pdf`로 정리한다 (`doctree organize`)."""
+"""로컬 프로젝트 `contents/` 내 PDF를 `contents/<도서명>/<도서명>.pdf` 1단계 평탄 구조로 정리한다 (`doctree organize`)."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from doctree.drive_sync.workspace_sync_engine import scan_workspace_contents
 from doctree.runtime_env.boundary_errors import ClassificationError
-from doctree.runtime_env.workspace_settings import WORKSPACE_DIR, PathLike, normalize_nfc
+from doctree.runtime_env.workspace_settings import (
+    WORKSPACE_DIR,
+    PathLike,
+    discover_local_pdfs,
+    normalize_nfc,
+)
 
 __all__ = [
     "RelocationMove",
@@ -80,24 +86,54 @@ def _resolve_contents_dir(project: PathLike, workspace_dir: PathLike | None) -> 
     return project_dir, contents_dir
 
 
+def _discover_candidate_pdfs(contents_dir: Path, *, flatten_nested: bool) -> list[Path]:
+    if not flatten_nested:
+        return sorted(
+            (p for p in contents_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
+            key=lambda p: normalize_nfc(p.name),
+        )
+    pdfs = [
+        p
+        for p in discover_local_pdfs([contents_dir])
+        if not any(part.startswith(".") for part in p.relative_to(contents_dir).parts[:-1])
+    ]
+    return sorted(pdfs, key=lambda p: normalize_nfc(p.relative_to(contents_dir).as_posix()))
+
+
+def _is_already_canonical_nfc(contents_dir: Path, pdf_path: Path, stem: str, nfc_name: str) -> bool:
+    rel_parts = pdf_path.relative_to(contents_dir).parts
+    return len(rel_parts) == 2 and rel_parts[0] == stem and rel_parts[1] == nfc_name
+
+
+def _is_true_conflict(pdf_path: Path, dst_path: Path) -> bool:
+    return dst_path.exists() and not os.path.samefile(pdf_path, dst_path)
+
+
 def plan_contents_relocation(
     project: PathLike,
     *,
     workspace_dir: PathLike | None = None,
+    flatten_nested: bool = False,
 ) -> RelocationPlan:
-    """`contents/` 바로 아래 놓인 `*.pdf` 목록을 스캔해 파일 변경 없이 이동 계획을 수립한다."""
+    """`contents/` 내 PDF 목록을 스캔해 파일 변경 없이 `contents/<도서명>/<도서명>.pdf` 이동 계획을 수립한다."""
     project_dir, contents_dir = _resolve_contents_dir(project, workspace_dir)
-    root_pdfs = sorted(
-        (p for p in contents_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
-        key=lambda p: normalize_nfc(p.name),
-    )
+    candidates = _discover_candidate_pdfs(contents_dir, flatten_nested=flatten_nested)
     moves: list[RelocationMove] = []
     conflicts: list[RelocationMove] = []
-    for pdf_path in root_pdfs:
+    seen_destinations: set[Path] = set()
+
+    for pdf_path in candidates:
         stem = normalize_nfc(pdf_path.stem).strip()
-        dst_path = contents_dir / stem / normalize_nfc(pdf_path.name)
+        nfc_name = f"{stem}.pdf"
+        if _is_already_canonical_nfc(contents_dir, pdf_path, stem, nfc_name):
+            continue
+        dst_path = contents_dir / stem / nfc_name
         item = RelocationMove(source=pdf_path, destination=dst_path)
-        (conflicts if dst_path.exists() else moves).append(item)
+        if _is_true_conflict(pdf_path, dst_path) or dst_path in seen_destinations:
+            conflicts.append(item)
+        else:
+            seen_destinations.add(dst_path)
+            moves.append(item)
 
     return RelocationPlan(
         project_dir=project_dir,
@@ -107,39 +143,78 @@ def plan_contents_relocation(
     )
 
 
+def _ensure_nfc_book_dir(contents_dir: Path, dst_dir: Path) -> None:
+    if dst_dir.is_dir():
+        for p in contents_dir.iterdir():
+            if os.path.samefile(p, dst_dir) and p.name != dst_dir.name:
+                tmp_dir = contents_dir / f".{dst_dir.name}.nfc_dir_tmp"
+                p.replace(tmp_dir)
+                tmp_dir.replace(dst_dir)
+                break
+    dst_dir.mkdir(parents=True, exist_ok=True)
+
+
+def _execute_single_move(contents_dir: Path, move: RelocationMove) -> None:
+    tmp_pdf = contents_dir / f".{move.destination.name}.move_tmp"
+    move.source.replace(tmp_pdf)
+    _ensure_nfc_book_dir(contents_dir, move.destination.parent)
+    tmp_pdf.replace(move.destination)
+
+
+def _clean_single_ancestor_dir(d: Path) -> None:
+    for child in list(d.iterdir()):
+        if child.name == ".DS_Store" or (child.is_symlink() and not child.exists()):
+            child.unlink()
+    if not any(d.iterdir()):
+        d.rmdir()
+
+
+def _prune_source_ancestors(contents_dir: Path, moves: tuple[RelocationMove, ...]) -> None:
+    ancestors: set[Path] = set()
+    for move in moves:
+        cur = move.source.parent
+        while cur != contents_dir and cur.is_relative_to(contents_dir):
+            ancestors.add(cur)
+            cur = cur.parent
+    for d in sorted(ancestors, key=lambda p: (-len(p.parts), p.as_posix())):
+        _clean_single_ancestor_dir(d)
+
+
 def apply_contents_relocation(
     project: PathLike,
     *,
     workspace_dir: PathLike | None = None,
     cache_path: PathLike | None = None,
+    flatten_nested: bool = False,
 ) -> RelocationPlan:
-    """충돌 없는 `contents/*.pdf`를 동일 파일시스템 원자적 rename으로 옮기고 로컬 해시 캐시를 갱신한다."""
-    plan = plan_contents_relocation(project, workspace_dir=workspace_dir)
+    """충돌 없는 PDF를 동일 파일시스템 원자적 rename으로 옮기고 빈 구형 하위 폴더와 해시 캐시를 정리한다."""
+    plan = plan_contents_relocation(project, workspace_dir=workspace_dir, flatten_nested=flatten_nested)
     for move in plan.moves:
-        move.destination.parent.mkdir(parents=True, exist_ok=True)
-        move.source.replace(move.destination)
-
-    if cache_path and plan.moves:
-        ws = Path(workspace_dir or plan.project_dir.parent).resolve()
+        _execute_single_move(plan.contents_dir, move)
+    if flatten_nested and plan.moves:
+        _prune_source_ancestors(plan.contents_dir, plan.moves)
+    if plan.moves and cache_path is not None:
+        ws = Path(workspace_dir or WORKSPACE_DIR).resolve()
         scan_workspace_contents(ws, cache_path=cache_path)
     return plan
 
 
-def format_relocation_plan(plan: RelocationPlan, *, applied: bool = False) -> str:
-    """정리 미리보기 또는 실행 결과를 사람이 읽기 좋은 보고서 문자열로 포맷한다."""
-    header = (
-        f"📦 {plan.project_dir.name}: "
-        f"{'이동 완료' if applied else '옮길 PDF'} {len(plan.moves)}개 · 충돌 {len(plan.conflicts)}개"
-    )
+def format_relocation_plan(plan: RelocationPlan, *, applied: bool) -> str:
+    """터미널에 표시할 정리 계획 또는 완료 요약을 생성한다."""
+    proj_name = plan.project_dir.name
+    if applied:
+        header = f"✅ {proj_name}: 이동 완료 {len(plan.moves)}개 · 충돌 {len(plan.conflicts)}개"
+    else:
+        suffix = " (실제 이동은 --apply 추가)" if plan.moves else ""
+        header = f"📦 {proj_name}: 옮길 PDF {len(plan.moves)}개 · 충돌 {len(plan.conflicts)}개{suffix}"
+
     lines = [header]
-    for move in plan.moves:
-        src_rel = move.source.relative_to(plan.project_dir).as_posix()
-        dst_rel = move.destination.relative_to(plan.project_dir).as_posix()
-        lines.append(f"- {src_rel} ➔ {dst_rel}")
-    for conflict in plan.conflicts:
-        src_rel = conflict.source.relative_to(plan.project_dir).as_posix()
-        dst_rel = conflict.destination.relative_to(plan.project_dir).as_posix()
-        lines.append(f"⚠️ 충돌 건너뜀 (대상 이미 존재): {src_rel} ✕ {dst_rel}")
-    if not applied and plan.moves:
-        lines.append("(미리보기입니다. 실제로 옮기려면 --apply)")
+    lines.extend(
+        f"  • {m.source.relative_to(plan.project_dir)} ➔ {m.destination.relative_to(plan.project_dir)}"
+        for m in plan.moves
+    )
+    lines.extend(
+        f"  ⚠️ 충돌 건너뜀 (대상 존재): {c.source.relative_to(plan.project_dir)} ➔ {c.destination.relative_to(plan.project_dir)}"
+        for c in plan.conflicts
+    )
     return "\n".join(lines) + "\n"

@@ -1,0 +1,310 @@
+# ---
+# title: test_project_resetter
+# description: 프로젝트 뼈대 초기화(project_resetter.py) 및 doctree scaffold --reset 명령 테스트
+# authors: [coralstay]
+# license: AGPL-3.0-only
+# status: draft
+# created_date: '2026-11-30'
+# updated_date: '2026-11-30'
+# ---
+"""프로젝트 뼈대 초기화(`project_resetter.py` 및 `doctree scaffold --reset`) 단위·통합·E2E 테스트."""
+from __future__ import annotations
+
+import io
+import os
+import subprocess
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import yaml
+from rich.console import Console
+
+from doctree import runtime_env
+from doctree.doctree_cli import command_dispatcher as cli
+from doctree.runtime_env.boundary_errors import ClassificationError
+from doctree.runtime_env.project_resetter import (
+    ScaffoldResetOptions,
+    _unlink_or_rmtree,
+    apply_scaffold_reset,
+    format_scaffold_reset_plan,
+    plan_scaffold_reset,
+)
+from doctree.runtime_env.project_scaffolder import verify_project_scaffold
+from doctree.runtime_env.workspace_settings import BASE_DIR
+
+
+def _build_dirty_handcrafted_track(track_dir: Path, ext_lib_target: Path) -> None:
+    """다양한 파생 산출물·구형 설정·원본 데이터가 뒤섞인 테스트용 트랙을 구성한다."""
+    (track_dir / ".git").mkdir(parents=True)
+    (track_dir / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (track_dir / "LICENSE").write_text("AGPL-3.0-only\n", encoding="utf-8")
+    (track_dir / ".doctree-track.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "track": "sample-track",
+                "target_lang": "cpp",
+                "content_langs": ["cpp", "c"],
+                "cli_entrypoint": "scripts/old_cli.py",
+                "docs_in_readme": True,
+                "gitignore_entries": ["/legacy_cache/"],
+                "runner": {
+                    "compile_check": ["clang++", "-fsyntax-only", "{file}"],
+                    "run": ["clang++", "{main}"],
+                    "test": ["ctest", "{dir}"],
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    (track_dir / "CMakeLists.txt").write_text("project(old)\n", encoding="utf-8")
+    for idx in range(16):
+        extra = track_dir / f"legacy_dir_{idx:02d}"
+        extra.mkdir()
+        (extra / "junk.txt").write_text("junk\n", encoding="utf-8")
+
+    # 파생 폴더 및 스크립트 잔재
+    (track_dir / "content_data" / "BookA").mkdir(parents=True)
+    (track_dir / "content_data" / "BookA" / "chap01.txt").write_text("ir\n", encoding="utf-8")
+    (track_dir / "practice" / "BookA").mkdir(parents=True)
+    (track_dir / "tips").mkdir(parents=True)
+    (track_dir / "tips" / "snippets.md").write_text("# old\n", encoding="utf-8")
+    (track_dir / "scripts").mkdir(parents=True)
+    (track_dir / "scripts" / "old_cli.py").write_text("print(1)\n", encoding="utf-8")
+    (track_dir / "scripts" / "run.sh").write_text("#!/usr/bin/env bash\necho old\n", encoding="utf-8")
+
+    # .opensource: 심볼릭 링크는 보존, 일반 파일은 삭제 대상
+    oss = track_dir / ".opensource"
+    oss.mkdir()
+    os.symlink(ext_lib_target, oss / "googletest")
+    (oss / "stray_note.txt").write_text("remove me\n", encoding="utf-8")
+
+    # contents/: (1) PDF+파생 .md, (2) 법령 텍스트 원문, (3) 하위 폴더만 있는 레퍼런스, (4) 빈 폴더, (5) 루트 파일/매니페스트, (6) 중첩 .ocr
+    cdir = track_dir / "contents"
+    (cdir / ".ocr-cache" / "sub" / ".DS_Store").mkdir(parents=True)
+    (cdir / "_packs_manifest.json").write_text("{}\n", encoding="utf-8")
+    (cdir / "raw_web_crawl.md").write_text("# Official Docs\n", encoding="utf-8")
+
+    book_bin = cdir / "BookBin"
+    (book_bin / ".ocr").mkdir(parents=True)
+    (book_bin / ".ocr" / "page_0001.ocr.txt").write_text("ocr\n", encoding="utf-8")
+    (book_bin / "BookBin.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+    (book_bin / "BookBin.md").write_text("# extracted\n", encoding="utf-8")
+    (book_bin / "metadata.json").write_text("{}\n", encoding="utf-8")
+
+    law_raw = cdir / "LawStatute"
+    law_raw.mkdir()
+    (law_raw / "LawStatute.md").write_text("# 제1조(목적)\n", encoding="utf-8")
+    (law_raw / "metadata.json").write_text('{"source":"law.go.kr"}\n', encoding="utf-8")
+
+    nested_ref = cdir / "CppRefHtml"
+    (nested_ref / "html").mkdir(parents=True)
+    (nested_ref / "html" / "index.html").write_text("<html/>\n", encoding="utf-8")
+
+    (cdir / "EmptyBookDir").mkdir()
+
+
+def _assert_clean_handcrafted_skeleton(track: Path) -> None:
+    ok, missing = verify_project_scaffold("handcrafted", track)
+    assert ok is True and missing == ()
+    assert (track / ".git" / "HEAD").is_file()
+    assert (track / "LICENSE").is_file()
+    assert (track / ".opensource" / "googletest").is_symlink()
+    assert not (track / ".opensource" / "stray_note.txt").exists()
+    assert not (track / "CMakeLists.txt").exists()
+    assert list((track / "content_data").iterdir()) == []
+    assert list((track / "practice").iterdir()) == []
+    assert list((track / "tips").iterdir()) == []
+    assert len(list((track / "scripts").iterdir())) == 6
+    assert (track / "contents" / "BookBin" / "BookBin.pdf").is_file()
+    assert not (track / "contents" / "BookBin" / "BookBin.md").exists()
+    assert not (track / "contents" / "BookBin" / ".ocr").exists()
+    assert (track / "contents" / "LawStatute" / "LawStatute.md").is_file()
+    assert (track / "contents" / "CppRefHtml" / "html" / "index.html").is_file()
+    assert (track / "contents" / "raw_web_crawl.md").is_file()
+    assert not (track / "contents" / "EmptyBookDir").exists()
+
+
+@pytest.mark.unit
+def test_plan_and_apply_scaffold_reset_preserves_raw_and_git(tmp_path: Path) -> None:
+    """Dry-run은 파일을 보존하고, apply_scaffold_reset은 순수 뼈대 + contents 원본 + .git/LICENSE만 남긴다."""
+    assert runtime_env.apply_scaffold_reset is apply_scaffold_reset
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    ext_lib = tmp_path / "ext_gtest"
+    ext_lib.mkdir()
+    track = ws / "handcrafted-cpp"
+    _build_dirty_handcrafted_track(track, ext_lib)
+
+    opts = ScaffoldResetOptions(workspace_dir=ws)
+    dry_plan = plan_scaffold_reset("handcrafted", track, options=opts)
+    assert dry_plan.track_lang == "cpp"
+    assert {"CMakeLists.txt", "contents/BookBin/BookBin.md", "contents/EmptyBookDir"} <= set(dry_plan.removed_paths)
+    assert {"contents/BookBin/BookBin.pdf", "contents/LawStatute", "contents/CppRefHtml"} <= set(dry_plan.preserved_raw_items)
+    assert ".opensource/googletest" not in dry_plan.removed_paths
+    assert (track / "CMakeLists.txt").is_file()
+    assert "... 외 " in format_scaffold_reset_plan(dry_plan, applied=False)
+
+    applied_plan = apply_scaffold_reset("handcrafted", track, options=opts)
+    assert "적용 완료" in format_scaffold_reset_plan(applied_plan, applied=True)
+    _assert_clean_handcrafted_skeleton(track)
+
+    manifest = yaml.safe_load((track / ".doctree-track.yaml").read_text(encoding="utf-8"))
+    assert manifest["track"] == "sample-track"
+    assert manifest["content_langs"] == ["cpp", "c"]
+    assert "cli_entrypoint" not in manifest
+    assert manifest["runner"]["compile_check"] == ["clang++", "-fsyntax-only", "{file}"]
+
+
+@pytest.mark.unit
+def test_reset_new_or_minimal_dirs_and_guard_rails(tmp_path: Path) -> None:
+    """빈/미존재 폴더 초기화, --lang 지정, 부분 runner, toolchain 프로필 및 보호 경로 차단 분기를 검증한다."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    # 1) 보호 경로(워크스페이스 루트, BASE_DIR, 심볼릭 링크) 차단
+    with pytest.raises(ClassificationError, match="보호된 컨트롤러·워크스페이스"):
+        plan_scaffold_reset("handcrafted", ws, options=ScaffoldResetOptions(workspace_dir=ws))
+    with pytest.raises(ClassificationError, match="보호된 컨트롤러·워크스페이스"):
+        plan_scaffold_reset("handcrafted", BASE_DIR, options=ScaffoldResetOptions(workspace_dir=ws))
+
+    sym_track = ws / "dev-toolchain"
+    os.symlink(ws, sym_track)
+    with pytest.raises(ClassificationError, match="심볼릭 링크 디렉토리"):
+        plan_scaffold_reset("toolchain", sym_track, options=ScaffoldResetOptions(workspace_dir=ws))
+
+    # 2) 빈 --lang 거부
+    with pytest.raises(ClassificationError, match="--lang 값은 비어 있을 수 없습니다"):
+        plan_scaffold_reset("handcrafted", ws / "new-track", options=ScaffoldResetOptions(target_lang="   ", workspace_dir=ws))
+
+    # 3) 아직 생성되지 않은 신규 디렉토리에 기본 언어(python)로 --reset --apply 실행
+    fresh = ws / "brand-new"
+    plan_fresh = apply_scaffold_reset("handcrafted", fresh, options=ScaffoldResetOptions(workspace_dir=ws))
+    assert plan_fresh.removed_paths == ()
+    assert plan_fresh.track_lang == "python"
+    assert verify_project_scaffold("handcrafted", fresh) == (True, ())
+    short_report = format_scaffold_reset_plan(plan_fresh, applied=True)
+    assert "... 외 " not in short_report
+
+    # 4) 기존 매니페스트의 언어 변경(--lang ts) 및 compile_check만 있는 부분 runner 분기
+    partial = ws / "partial-runner"
+    partial.mkdir()
+    (partial / ".doctree-track.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "track": "partial-runner",
+                "target_lang": "js",
+                "runner": {"compile_check": ["tsc", "--noEmit", "{file}"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    apply_scaffold_reset("handcrafted", partial, options=ScaffoldResetOptions(target_lang="ts", workspace_dir=ws))
+    updated_m = yaml.safe_load((partial / ".doctree-track.yaml").read_text(encoding="utf-8"))
+    assert updated_m["target_lang"] == "ts"
+    assert updated_m["content_langs"] == ["ts"]
+    assert updated_m["runner"] == {"compile_check": ["tsc", "--noEmit", "{file}"]}
+
+    # 5) toolchain 프로필(track_lang=None), runner 미지정 매니페스트 및 이미 사라진 경로 _unlink_or_rmtree 안전 무시
+    no_runner = ws / "no-runner"
+    no_runner.mkdir()
+    (no_runner / ".doctree-track.yaml").write_text(
+        yaml.safe_dump({"schema_version": 1, "track": "no-runner", "target_lang": "python"}),
+        encoding="utf-8",
+    )
+    apply_scaffold_reset("handcrafted", no_runner, options=ScaffoldResetOptions(workspace_dir=ws))
+    assert "runner" not in yaml.safe_load((no_runner / ".doctree-track.yaml").read_text(encoding="utf-8"))
+
+    tc_dir = ws / "my-tc"
+    tc_dir.mkdir()
+    plan_tc = apply_scaffold_reset("toolchain", tc_dir, options=ScaffoldResetOptions(workspace_dir=ws))
+    assert plan_tc.track_lang is None
+    assert verify_project_scaffold("toolchain", tc_dir) == (True, ())
+    _unlink_or_rmtree(tmp_path / "nonexistent_ghost_path")
+
+
+@pytest.mark.e2e
+def test_cli_scaffold_reset_flags_and_subprocess_e2e(tmp_path: Path) -> None:
+    """CLI `doctree scaffold --reset [--apply]` 플래그 검증 및 실제 서브프로세스 E2E 실행을 확인한다."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    proj = ws / "law-demo"
+    (proj / "contents" / "K-IFRS-1117").mkdir(parents=True)
+    (proj / "contents" / "K-IFRS-1117" / "K-IFRS-1117.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+    (proj / "contents" / "K-IFRS-1117" / "K-IFRS-1117.md").write_text("# derived\n", encoding="utf-8")
+    (proj / "bundles").mkdir()
+
+    buf = io.StringIO()
+    test_console = Console(file=buf, width=120, force_terminal=False, color_system=None)
+    with patch.object(cli, "console", test_console):
+        # 상호 배타 플래그 오류 검증
+        assert cli.main(["scaffold", "handcrafted", str(proj), "--check", "--reset"]) == 1
+        assert "--check와 --reset은 함께 사용할 수 없습니다" in buf.getvalue()
+
+        buf.truncate(0)
+        buf.seek(0)
+        assert cli.main(["scaffold", "handcrafted", str(proj), "--apply"]) == 1
+        assert "--apply는 --reset 모드에서만" in buf.getvalue()
+
+        # Dry-run CLI 호출
+        buf.truncate(0)
+        buf.seek(0)
+        assert cli.main(["scaffold", "handcrafted", str(proj), "--reset", "--workspace-dir", str(ws)]) == 0
+        assert "미리보기(Dry-run" in buf.getvalue()
+        assert (proj / "bundles").is_dir()
+
+        # In-process --reset --apply 호출 후 파생 폴더 재생성하여 subprocess E2E도 연속 검증
+        buf.truncate(0)
+        buf.seek(0)
+        assert cli.main(["scaffold", "handcrafted", str(proj), "--reset", "--apply", "--workspace-dir", str(ws)]) == 0
+        assert "적용 완료" in buf.getvalue()
+        assert not (proj / "bundles").exists()
+        (proj / "bundles").mkdir()
+        (proj / "contents" / "K-IFRS-1117" / "K-IFRS-1117.md").write_text("# derived\n", encoding="utf-8")
+
+    # 실제 CLI 서브프로세스 E2E (--reset --apply + --check)
+    res_apply = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "doctree.doctree_cli.command_dispatcher",
+            "scaffold",
+            "handcrafted",
+            str(proj),
+            "--reset",
+            "--apply",
+            "--lang",
+            "python",
+            "--workspace-dir",
+            str(ws),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_apply.returncode == 0, res_apply.stderr
+    assert "적용 완료" in res_apply.stdout
+    assert not (proj / "bundles").exists()
+    assert (proj / "contents" / "K-IFRS-1117" / "K-IFRS-1117.pdf").is_file()
+    assert not (proj / "contents" / "K-IFRS-1117" / "K-IFRS-1117.md").exists()
+
+    res_check = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "doctree.doctree_cli.command_dispatcher",
+            "scaffold",
+            "handcrafted",
+            str(proj),
+            "--check",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res_check.returncode == 0, res_check.stderr
+    assert "✅ 프로젝트 레이아웃 검증 통과" in res_check.stdout

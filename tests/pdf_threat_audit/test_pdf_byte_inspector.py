@@ -87,12 +87,12 @@ def test_inspect_pdf_detects_all_dangerous_tags_and_rejects_lookalikes(tmp_path)
     assert eof_ok is True
     assert tags == ("/JavaScript", "/JS", "/Launch", "/EmbeddedFiles", "/RichMedia", "/XFA")
 
-    # 접두사만 같고 뒤에 영숫자/밑줄이 이어지는 정상 식별자나 압축 스트림 내 '/JS'는 오탐하지 않는다
+    # 접두사만 같고 뒤에 영숫자/밑줄이 이어지는 정상 식별자나 압축 이미지 스트림 내 우연 바이트('/JS', '/XFA\xed')는 오탐하지 않는다
     benign_pdf = tmp_path / "benign_lookalikes.pdf"
     _make_pdf(
         benign_pdf,
         body=(
-            b"stream\n\x89\x50/JS\x00\xff\nendstream\n"
+            b"stream\n\x89\x50/JS\x00\xff\xc9/XFA\xed\xc4\xab/XFA'\xae\nendstream\n"
             b"<< /JavaScriptEngine 1 /S /JScript /LaunchPad 2 /EmbeddedFilesList 3 /RichMediaPlayer 4 /XFA_Form 5 >>"
         ),
     )

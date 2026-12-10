@@ -21,6 +21,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from googleapiclient.http import HttpRequest
 from hypothesis import example, given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
@@ -40,6 +41,7 @@ from doctree.drive_sync.workspace_sync_engine import (
     load_local_contents_cache,
     pull_drive_pdf_to_project,
     resolve_drive_record_for_pull,
+    sanitize_pdf_filename,
     save_local_contents_cache,
     scan_workspace_contents,
 )
@@ -607,6 +609,70 @@ def test_stateful_workspace_sync_and_pull_fault_preservation() -> None:
         WorkspaceSyncStateMachine,
         settings=settings(max_examples=20, stateful_step_count=10, deadline=None),
     )
+
+
+def test_streaming_http_request_download_and_fault_cleanup(tmp_path: Path) -> None:
+    """실제 HttpRequest 인스턴스일 때 MediaIoBaseDownload 청크 스트리밍·검증·임시파일 정리를 검증한다."""
+    assert sanitize_pdf_filename(None, "A/B.pdf") == "A-B.pdf"
+    ws = tmp_path / "ws"
+    pdf_bytes = b"%PDF-1.7\nstreamed\n%%EOF\n"
+    sha = hashlib.sha256(pdf_bytes).hexdigest()
+    records = [{"id": "s1", "name": "StreamBook.pdf", "folder_path": "", "sha256": sha}]
+
+    req = HttpRequest(MagicMock(), lambda _r, c: c, "https://example.invalid/media")
+    drive = MagicMock()
+    drive.service.files.return_value.get_media.return_value = req
+
+    def _fake_downloader(fh: Any, _request: Any, **_kwargs: Any) -> Any:
+        calls = {"n": 0}
+        dl = MagicMock()
+
+        def _next_chunk(num_retries: int = 0) -> tuple[None, bool]:
+            assert num_retries == 3
+            calls["n"] += 1
+            if calls["n"] == 1:
+                fh.write(pdf_bytes[:10])
+                return None, False
+            fh.write(pdf_bytes[10:])
+            return None, True
+
+        dl.next_chunk.side_effect = _next_chunk
+        return dl
+
+    with patch("doctree.drive_sync.workspace_sync_engine.MediaIoBaseDownload", side_effect=_fake_downloader):
+        _, saved = pull_drive_pdf_to_project(drive, records, "s1", "databases", workspace_dir=ws)
+    assert saved.read_bytes() == pdf_bytes
+    assert not list(saved.parent.glob(".*.tmp"))
+
+
+def test_streaming_http_request_error_and_bad_hash_cleanup(tmp_path: Path) -> None:
+    """청크 스트리밍 중 네트워크 예외 또는 해시 불일치 시 임시 파일을 남기지 않고 DriveListError를 던진다."""
+    ws = tmp_path / "ws"
+    records = [{"id": "s2", "name": "Broken.pdf", "folder_path": "", "sha256": "a" * 64}]
+    req = HttpRequest(MagicMock(), lambda _r, c: c, "https://example.invalid/media")
+    drive = MagicMock()
+    drive.service.files.return_value.get_media.return_value = req
+
+    err_dl = MagicMock()
+    err_dl.next_chunk.side_effect = RuntimeError("socket reset")
+    with (
+        patch("doctree.drive_sync.workspace_sync_engine.MediaIoBaseDownload", return_value=err_dl),
+        pytest.raises(DriveListError, match="다운로드 실패"),
+    ):
+        pull_drive_pdf_to_project(drive, records, "s2", "databases", workspace_dir=ws)
+
+    def _corrupt_dl(fh: Any, _request: Any, **_kwargs: Any) -> Any:
+        dl = MagicMock()
+        dl.next_chunk.side_effect = lambda **_kw: (fh.write(b"bad-bytes"), True)[1:] and (None, True)
+        return dl
+
+    with (
+        patch("doctree.drive_sync.workspace_sync_engine.MediaIoBaseDownload", side_effect=_corrupt_dl),
+        pytest.raises(DriveListError, match="일치하지 않습니다"),
+    ):
+        pull_drive_pdf_to_project(drive, records, "s2", "databases", workspace_dir=ws)
+    assert not list((ws / "databases" / "contents").rglob(".*.tmp"))
+
 
 
 
