@@ -1,34 +1,36 @@
 # ---
 # title: index_renderer
-# description: 234권 공식문서·표준·최신 릴리즈 소스 공개 마크다운(OFFICIAL_DOCS_AND_SOURCES.md)·JSON 인덱스 생성기 및 즉시 검색기
+# description: doctree 라이브 SSOT 포인터 기반 공개 마크다운(OFFICIAL_DOCS_AND_SOURCES.md)·JSON 인덱스 생성기 및 즉시 검색기
 # authors: [coralstay]
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-10'
 # updated_date: '2026-12-10'
 # ---
-# [왜] 사람과 AI 에이전트가 234권 도서와 연결된 공식문서 URL·표준 URL·업스트림 최신 릴리즈 소스 및 로컬 미러 경로를
-#   GitHub 웹이나 CLI(doctree oss find)에서 1초 안에 찾아볼 수 있게 단일 공개 인덱스를 생성한다.
-# [동작] ReferenceRegistry와 234권 BookBinding을 바탕으로 OFFICIAL_DOCS_AND_SOURCES.md와 index.json을 원자적으로 기록하고,
-#   키워드 통합 검색(search_reference_hub) 결과를 반환한다.
-# [확인] tests/reference_hub/test_reference_hub.py, 100% 분기 커버리지 통과.
-# [한계] 외부 URL의 실시간 HTTP 생존 여부는 오프라인 렌더링 시 검사하지 않고 레지스트리 선언값을 그대로 출력한다.
+# [왜] 사람과 AI 에이전트가 doctree SSOT에 등록된 전체 도서·로컬 코퍼스와 연결된 공식문서·표준·최신 릴리즈 소스를
+#   권수 하드코딩 없이 GitHub 웹이나 CLI(doctree oss find)에서 1초 안에 찾아볼 수 있게 공개 인덱스를 생성한다.
+# [동작] doctree 포인터에서 동적 로드한 정준 분류·서지·코퍼스 항목을 바탕으로 OFFICIAL_DOCS_AND_SOURCES.md와
+#   index.json을 원자적으로 기록하고 키워드 통합 검색(search_reference_hub)을 제공한다.
+# [확인] tests/reference_hub/test_index_renderer.py, 100% 분기 커버리지 통과.
+# [한계] 로컬 코퍼스 개별 수백 건은 마크다운 가독성(400KB 미만)을 위해 트랙·분류 요약만 싣고 전수 목록은 index.json과 find CLI로 제공한다.
 from __future__ import annotations
 
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 from doctree.reference_hub.registry_models import (
-    BookBinding,
-    BookRecord,
+    CatalogItem,
+    CategoryNode,
+    ItemBinding,
     ReferenceRegistry,
     SourceEntry,
     StandardEntry,
     inspect_installed_version,
+    load_doctree_catalog,
     load_registry,
-    parse_verified_catalog,
-    resolve_book_bindings,
+    resolve_item_bindings,
 )
 from doctree.runtime_env.workspace_settings import atomic_write_text, normalize_nfc
 
@@ -85,19 +87,23 @@ def _standard_haystack(std: StandardEntry) -> str:
     return f"{std.id} {std.title} {std.issuer} {std.domain} {std.summary} {std.url}"
 
 
-def _book_haystack(book: BookRecord) -> str:
-    return f"{book.number} {book.category} {book.subcategory} {book.short_title} {book.full_title} {book.identifier}"
+def _item_haystack(item: CatalogItem) -> str:
+    return (
+        f"{item.item_id} {item.origin} {item.category_id} {item.category_name} "
+        f"{item.subcategory_name} {item.title} {item.track} {item.identifier}"
+    )
 
 
 def search_reference_hub(
     registry: ReferenceRegistry,
-    books: list[BookRecord],
+    categories: tuple[CategoryNode, ...],
+    items: list[CatalogItem],
     store_root: Path,
     query: str,
 ) -> dict[str, list[dict[str, Any]]]:
-    """키워드로 업스트림 소스·공식문서·표준·234권 도서를 통합 검색한다."""
+    """키워드로 업스트림 소스·공식문서·표준·doctree 전체 서지/코퍼스를 통합 검색한다."""
     needle = normalize_nfc(query).strip().lower()
-    bindings, _ = resolve_book_bindings(registry, books)
+    bindings, _, _ = resolve_item_bindings(registry, categories, items)
     matched_sources = [
         _source_row_dict(src, store_root)
         for src in registry.sources
@@ -115,23 +121,26 @@ def search_reference_hub(
         for std in registry.standards
         if _matches_query(_standard_haystack(std), needle)
     ]
-    matched_books = [
+    matched_items = [
         {
-            "number": b.book.number,
-            "category": b.book.category,
-            "subcategory": b.book.subcategory,
-            "title": b.book.short_title,
-            "identifier": b.book.identifier,
+            "item_id": b.item.item_id,
+            "origin": b.item.origin,
+            "category_id": b.item.category_id,
+            "category": b.item.category_name,
+            "subcategory": b.item.subcategory_name,
+            "title": b.item.title,
+            "track": b.item.track,
+            "identifier": b.item.identifier,
             "sources": [s.slug for s in b.sources],
             "standards": [st.id for st in b.standards],
         }
         for b in bindings
-        if _matches_query(_book_haystack(b.book), needle)
+        if _matches_query(_item_haystack(b.item), needle)
     ]
     return {
         "sources": matched_sources,
         "standards": matched_standards,
-        "books": matched_books,
+        "items": matched_items,
     }
 
 
@@ -170,68 +179,116 @@ def _render_standards_section(standards: tuple[StandardEntry, ...]) -> list[str]
     return lines
 
 
-def _render_books_section(bindings: list[BookBinding]) -> list[str]:
+def _render_category_ontology_section(
+    registry: ReferenceRegistry,
+    categories: tuple[CategoryNode, ...],
+    bindings: list[ItemBinding],
+) -> list[str]:
+    drive_counts = Counter(b.item.category_id for b in bindings if b.item.origin == "drive_snapshot")
+    local_counts = Counter(b.item.category_id for b in bindings if b.item.origin == "local_corpus")
+    src_map = registry.source_map()
+    std_map = registry.standard_map()
     lines = [
-        "## 3. 234권 보유 도서·논문 전수 매핑 (공식문서 · 표준 · 업스트림 소스)",
+        f"## 3. doctree 정준 분류 트리 전수 매핑 (`{len(categories)}`개 `category_id`)",
+        "",
+        "| 정준 `category_id` | 대분야 / 세부분야 | Drive | 로컬 코퍼스 | 연계 업스트림 소스 | 연계 표준 문서 |",
+        "| :--- | :--- | ---: | ---: | :--- | :--- |",
+    ]
+    for node in categories:
+        src_slugs, std_ids = registry.category_rules.get(node.category_id, ((), ()))
+        src_txt = " · ".join(f"[`{s}`]({src_map[s].upstream_url})" for s in src_slugs if s in src_map) or "`-`"
+        std_txt = " · ".join(f"[{i}]({std_map[i].url})" for i in std_ids if i in std_map) or "`-`"
+        lines.append(
+            f"| `{node.category_id}` | {node.group_name} / {node.name} | "
+            f"{drive_counts[node.category_id]} | {local_counts[node.category_id]} | {src_txt} | {std_txt} |"
+        )
+    lines.append("")
+    return lines
+
+
+def _render_drive_items_section(bindings: list[ItemBinding]) -> list[str]:
+    drive_items = [b for b in bindings if b.item.origin == "drive_snapshot"]
+    lines = [
+        f"## 4. Drive 스냅샷 도서·논문 개별 매핑 (`{len(drive_items):,}`건)",
         "",
     ]
-    grouped: dict[str, list[BookBinding]] = {}
-    for binding in bindings:
-        grouped.setdefault(binding.book.category, []).append(binding)
+    grouped: dict[str, list[ItemBinding]] = {}
+    for b in drive_items:
+        grouped.setdefault(b.item.category_name, []).append(b)
     for cat, items in grouped.items():
         lines.extend([
             f"### {cat} ({len(items)}건)",
             "",
-            "| # | 세부분야 | 도서·논문 | 연계 소스 (로컬/업스트림) | 연계 공식문서 · 표준 |",
-            "| :-: | :--- | :--- | :--- | :--- |",
+            "| ID | 정준 `category_id` | 도서·논문 | 식별자 (보강) | 연계 소스 | 연계 표준 |",
+            "| :---: | :--- | :--- | :--- | :--- | :--- |",
         ])
         for b in items:
-            src_txt = (
-                " · ".join(f"[`{s.slug}`]({s.upstream_url})" for s in b.sources)
-                if b.sources
-                else "`-`"
-            )
+            src_txt = " · ".join(f"[`{s.slug}`]({s.upstream_url})" for s in b.sources) if b.sources else "`-`"
             std_txt = " · ".join(f"[{st.id}]({st.url})" for st in b.standards) if b.standards else "`-`"
+            ident = f"`{b.item.identifier}`" if b.item.identifier else "`-`"
             lines.append(
-                f"| {b.book.number} | {b.book.subcategory} | **{b.book.short_title}** | {src_txt} | {std_txt} |"
+                f"| `{b.item.item_id}` | `{b.item.category_id}` | **{b.item.title}** | {ident} | {src_txt} | {std_txt} |"
             )
         lines.append("")
     return lines
 
 
+def _render_local_corpus_summary(bindings: list[ItemBinding]) -> list[str]:
+    local_items = [b for b in bindings if b.item.origin == "local_corpus"]
+    by_track = Counter((b.item.track, b.item.category_id, b.item.subcategory_name) for b in local_items)
+    lines = [
+        f"## 5. 로컬 코퍼스 트랙별 집계 (`{len(local_items):,}`건 — 전수 항목은 [`index.json`](./index.json) 및 `doctree oss find`로 조회)",
+        "",
+        "| 트랙 | 정준 `category_id` | 세부분야 | 수록 건수 |",
+        "| :--- | :--- | :--- | ---: |",
+    ]
+    for (track, cid, subname), cnt in sorted(by_track.items()):
+        lines.append(f"| `{track}` | `{cid}` | {subname} | **{cnt:,}건** |")
+    lines.append("")
+    return lines
+
+
 def render_markdown_index(
     registry: ReferenceRegistry,
-    bindings: list[BookBinding],
+    categories: tuple[CategoryNode, ...],
+    bindings: list[ItemBinding],
     store_root: Path,
     *,
+    snapshot_name: str,
     generated_at: str,
 ) -> str:
-    """사람과 에이전트가 GitHub 웹에서 즉시 열람하는 OFFICIAL_DOCS_AND_SOURCES.md를 생성한다."""
+    """doctree 라이브 포인터를 기반으로 공개 OFFICIAL_DOCS_AND_SOURCES.md를 생성한다."""
     source_rows = [_source_row_dict(src, store_root) for src in registry.sources]
     installed_cnt = sum(1 for r in source_rows if r["installed_version"])
+    drive_cnt = sum(1 for b in bindings if b.item.origin == "drive_snapshot")
+    local_cnt = sum(1 for b in bindings if b.item.origin == "local_corpus")
     lines = [
-        "# 234권 도서 연계 공식문서 · 표준 · 최신 릴리즈 소스코드 마스터 허브",
+        "# doctree 연계 공식문서 · 국제/국가 표준 · 업스트림 최신 릴리즈 소스코드 마스터 허브",
         "",
         "> **SSOT**: [`registry.yaml`](./registry.yaml) · **기계 조회용 JSON**: [`index.json`](./index.json) · "
-        "**234권 서지 대장**: [`VERIFIED_LIBRARY_CATALOG.md`](../doctree/docs/VERIFIED_LIBRARY_CATALOG.md)",
+        f"**doctree 정준 분류**: [`{registry.pointers.category_tree}`](../{registry.pointers.category_tree})",
         "",
-        f"- **최종 생성**: `{generated_at}`",
-        f"- **연계 도서·논문**: **{len(bindings):,}건** (16대 분야 전수 매핑)",
-        f"- **업스트림 소스·공식문서 패키지**: **{len(source_rows)}종** (로컬 `.opensource/` 고정 설치 `{installed_cnt}종` · 링크 우선 `{len(source_rows) - installed_cnt}종`)",
+        f"- **최종 생성**: `{generated_at}` (doctree 최신 스냅샷 포인터: `{snapshot_name}`)",
+        f"- **연계 서지·코퍼스 (doctree 동적 집계)**: **총 {len(bindings):,}건** "
+        f"(Drive 스냅샷 `{drive_cnt:,}건` + 로컬 코퍼스 `{local_cnt:,}건` · 정준 `{len(categories)}`개 `category_id` 전수 매핑)",
+        f"- **업스트림 소스·공식문서 패키지**: **{len(source_rows)}종** "
+        f"(로컬 `.opensource/` 고정 설치 `{installed_cnt}종` · 링크 우선 `{len(source_rows) - installed_cnt}종`)",
         f"- **국제·산업·국가 표준 문서**: **{len(registry.standards)}종** (RFC · ISO/IEC/IEEE · POSIX · JLS/JVMS · ECMA · KCS/KDS · 법제처 등)",
         "",
         "## 에이전트 · 사람 즉시 조회 CLI (`doctree oss`)",
         "",
         "```bash",
-        "# 키워드로 공식문서 URL · 표준 URL · 로컬 .opensource/<slug>/current 경로 1초 검색",
+        "# 키워드로 공식문서 URL · 표준 URL · 로컬 .opensource/<slug>/current 경로 · 서지/코퍼스 1초 검색",
         "doctree oss find postgres",
-        "doctree oss find rfc --json",
+        "doctree oss find KCS --json",
         "",
-        "# 업스트림 GitHub/kernel.org 최신 안정 릴리즈 확인 (레지스트리·인덱스 반영 시 --write)",
-        "doctree oss check --slug postgres --slug pytorch",
+        "# doctree 라이브 포인터 기준 공개 인덱스 재생성 및 전수 매핑 무결성 검증",
+        "doctree oss render --strict",
         "",
-        "# 최신 릴리즈 로컬 동기화 (기본 dry-run, 실제 다운로드·전개·current 교체는 --apply)",
-        "doctree oss sync --slug postgres",
+        "# 업스트림 GitHub/kernel.org 최신 안정 릴리즈 확인 (--write 시 registry.yaml·인덱스 반영)",
+        "GH_TOKEN=\"$(gh auth token)\" doctree oss check --slug postgres --write",
+        "",
+        "# 최신 안정 릴리즈 로컬 동기화 (기본 dry-run, 실제 다운로드·SHA-256 검증·current 교체는 --apply)",
         "doctree oss sync --slug postgres --apply",
         "```",
         "",
@@ -242,72 +299,113 @@ def render_markdown_index(
     lines.extend(["---", ""])
     lines.extend(_render_standards_section(registry.standards))
     lines.extend(["---", ""])
-    lines.extend(_render_books_section(bindings))
+    lines.extend(_render_category_ontology_section(registry, categories, bindings))
+    lines.extend(["---", ""])
+    lines.extend(_render_drive_items_section(bindings))
+    lines.extend(["---", ""])
+    lines.extend(_render_local_corpus_summary(bindings))
     return "\n".join(lines)
+
+
+def _serialize_item_binding(b: ItemBinding) -> dict[str, Any]:
+    return {
+        "item_id": b.item.item_id,
+        "origin": b.item.origin,
+        "category_id": b.item.category_id,
+        "category": b.item.category_name,
+        "subcategory": b.item.subcategory_name,
+        "title": b.item.title,
+        "track": b.item.track,
+        "identifier": b.item.identifier,
+        "sources": [s.slug for s in b.sources],
+        "standards": [st.id for st in b.standards],
+    }
+
+
+def _serialize_category_node(registry: ReferenceRegistry, node: CategoryNode) -> dict[str, Any]:
+    srcs, stds = registry.category_rules.get(node.category_id, ((), ()))
+    return {
+        "category_id": node.category_id,
+        "group_id": node.group_id,
+        "group_name": node.group_name,
+        "name": node.name,
+        "sources": list(srcs),
+        "standards": list(stds),
+    }
 
 
 def build_json_index(
     registry: ReferenceRegistry,
-    bindings: list[BookBinding],
+    categories: tuple[CategoryNode, ...],
+    bindings: list[ItemBinding],
     store_root: Path,
     *,
+    snapshot_name: str,
     generated_at: str,
 ) -> dict[str, Any]:
     """AI 에이전트와 도구가 파싱 없이 1회 로드로 조회할 JSON 인덱스를 생성한다."""
     source_rows = [_source_row_dict(src, store_root) for src in registry.sources]
+    drive_cnt = sum(1 for b in bindings if b.item.origin == "drive_snapshot")
+    local_cnt = sum(1 for b in bindings if b.item.origin == "local_corpus")
     return {
         "schema_version": registry.schema_version,
         "generated_at": generated_at,
         "store_root": registry.store_root,
-        "catalog_source": registry.catalog_source,
+        "snapshot_pointer": snapshot_name,
+        "doctree_pointers": {
+            "category_tree": registry.pointers.category_tree,
+            "content_category_map": registry.pointers.content_category_map,
+            "local_corpus_map": registry.pointers.local_corpus_map,
+            "snapshots_dir": registry.pointers.snapshots_dir,
+            "verified_catalog_overlay": registry.pointers.verified_catalog_overlay,
+        },
         "counts": {
-            "books": len(bindings),
+            "total_items": len(bindings),
+            "drive_items": drive_cnt,
+            "local_corpus_items": local_cnt,
+            "categories": len(categories),
             "sources": len(source_rows),
             "installed_sources": sum(1 for r in source_rows if r["installed_version"]),
             "standards": len(registry.standards),
         },
         "sources": source_rows,
         "standards": [
-            {
-                "id": st.id,
-                "title": st.title,
-                "issuer": st.issuer,
-                "domain": st.domain,
-                "url": st.url,
-                "summary": st.summary,
-            }
+            {"id": st.id, "title": st.title, "issuer": st.issuer, "domain": st.domain, "url": st.url, "summary": st.summary}
             for st in registry.standards
         ],
-        "books": [
-            {
-                "number": b.book.number,
-                "category": b.book.category,
-                "subcategory": b.book.subcategory,
-                "title": b.book.short_title,
-                "identifier": b.book.identifier,
-                "sources": [s.slug for s in b.sources],
-                "standards": [st.id for st in b.standards],
-            }
-            for b in bindings
-        ],
+        "categories": [_serialize_category_node(registry, node) for node in categories],
+        "items": [_serialize_item_binding(b) for b in bindings],
     }
 
 
 def write_reference_indexes(
     registry_path: Path,
-    catalog_path: Path,
     *,
     generated_at: str,
 ) -> dict[str, Any]:
-    """OFFICIAL_DOCS_AND_SOURCES.md와 index.json을 기록하고 검증 요약을 반환한다."""
+    """doctree 라이브 포인터를 읽어 OFFICIAL_DOCS_AND_SOURCES.md와 index.json을 기록한다."""
     registry = load_registry(registry_path)
-    books = parse_verified_catalog(catalog_path)
-    bindings, unmapped = resolve_book_bindings(registry, books)
     workspace_root = registry_path.parent.parent
+    categories, items, snapshot_name = load_doctree_catalog(workspace_root, registry.pointers)
+    bindings, unmapped_cats, unmapped_items = resolve_item_bindings(registry, categories, items)
     store_root = workspace_root / registry.store_root
 
-    md_text = render_markdown_index(registry, bindings, store_root, generated_at=generated_at)
-    json_obj = build_json_index(registry, bindings, store_root, generated_at=generated_at)
+    md_text = render_markdown_index(
+        registry,
+        categories,
+        bindings,
+        store_root,
+        snapshot_name=snapshot_name,
+        generated_at=generated_at,
+    )
+    json_obj = build_json_index(
+        registry,
+        categories,
+        bindings,
+        store_root,
+        snapshot_name=snapshot_name,
+        generated_at=generated_at,
+    )
 
     out_dir = registry_path.parent
     md_path = out_dir / "OFFICIAL_DOCS_AND_SOURCES.md"
@@ -319,9 +417,14 @@ def write_reference_indexes(
     return {
         "md_path": str(md_path),
         "json_path": str(json_path),
-        "total_books": len(books),
-        "mapped_books": len(bindings),
-        "unmapped_books": [f"{b.number}:{b.short_title}" for b in unmapped],
+        "snapshot_pointer": snapshot_name,
+        "total_categories": len(categories),
+        "total_items": len(items),
+        "mapped_items": len(bindings),
+        "drive_items": json_obj["counts"]["drive_items"],
+        "local_corpus_items": json_obj["counts"]["local_corpus_items"],
+        "unmapped_categories": unmapped_cats,
+        "unmapped_items": [f"{it.item_id}:{it.title}" for it in unmapped_items],
         "broken_symlinks": broken,
         "total_sources": len(registry.sources),
         "total_standards": len(registry.standards),

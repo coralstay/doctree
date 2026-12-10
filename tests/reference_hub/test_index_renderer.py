@@ -1,16 +1,16 @@
 # ---
 # title: test_index_renderer
-# description: reference_hub.index_renderer 단위 테스트 (공개 MD·JSON 인덱스 생성·상태 분류·키워드 검색)
+# description: reference_hub.index_renderer 단위 테스트 (doctree 라이브 포인터 기반 MD·JSON 생성·상태 분류·키워드 검색)
 # authors: [coralstay]
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-10'
 # updated_date: '2026-12-10'
 # ---
-# [왜] 공개 OFFICIAL_DOCS_AND_SOURCES.md 및 index.json 생성, 상태 분류(BROKEN_LINK/LINK_ONLY/UPDATE_AVAILABLE/PINNED_LOCAL)와 검색을 검증한다.
-# [동작] 4가지 상태의 소스와 표준·도서를 포함한 임시 워크스페이스에서 렌더링·검색 결과를 단언한다.
+# [왜] doctree 포인터로 동적 로드한 Drive·로컬 코퍼스의 공개 MD·JSON 인덱스 생성과 4가지 소스 상태·검색 정확성을 검증한다.
+# [동작] 4가지 소스 상태와 Drive·로컬 코퍼스·빈 규칙을 갖춘 격리 워크스페이스에서 렌더·검색 결과를 단언한다.
 # [확인] pytest tests/reference_hub/test_index_renderer.py --cov=doctree.reference_hub.index_renderer 100% 통과.
-# [한계] 외부 링크의 실제 HTTP 응답 코드는 검증하지 않는다.
+# [한계] 외부 URL의 실시간 HTTP 생존 코드는 검사하지 않는다.
 from __future__ import annotations
 
 import json
@@ -20,27 +20,21 @@ import pytest
 import yaml
 
 from doctree.reference_hub import (
+    load_doctree_catalog,
     load_registry,
-    parse_verified_catalog,
     search_reference_hub,
     write_reference_indexes,
 )
-
-_CAT = """# Cat
-### 📂 데이터베이스 (2건)
-| # | 세부분야 | 카탈로그명 ➔ 정식 서명 | 식별자 | 출간 | 무결성 |
-| :-: | :--- | :--- | :--- | :--- | :--- |
-| 001 | SQL 활용 | **SQL 쿡북**<br>↳ SQL Cookbook | `9791162245125` | 2022 | ok |
-| 002 | 어학 | **WORD**<br>↳ Word | `9791166836343` | 2023 | ok |
-"""
 
 
 @pytest.mark.unit
 def test_render_and_search_all_source_statuses(tmp_path: Path) -> None:
     ws = tmp_path / "freeride"
     ref_dir = ws / "references"
+    cfg_dir = ws / "doctree" / "config"
     store = ws / ".opensource"
     ref_dir.mkdir(parents=True)
+    cfg_dir.mkdir(parents=True)
     (store / "pg" / "REL_17_2").mkdir(parents=True)
     (store / "pg" / "current").symlink_to("REL_17_2")
     (store / "pinned" / "v1").mkdir(parents=True)
@@ -48,13 +42,70 @@ def test_render_and_search_all_source_statuses(tmp_path: Path) -> None:
     (store / "broken").mkdir(parents=True)
     (store / "broken" / "current").symlink_to("missing")
 
+    (cfg_dir / "category_tree.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "categories": [
+                    {
+                        "id": "databases",
+                        "name": "데이터베이스",
+                        "subcategories": [
+                            {"id": "databases.sql", "name": "SQL 활용"},
+                            {"id": "databases.empty", "name": "빈 규칙"},
+                        ],
+                    }
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    (cfg_dir / "content_category_map.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "contents": [
+                    {"file_id": "f1", "title": "SQL Cookbook", "category_id": "databases.sql"},
+                    {"file_id": "f2", "title": "No Source Book", "category_id": "databases.empty"},
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    (cfg_dir / "local_corpus_map.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "corpora": [
+                    {"id": "contents:databases/pg-tuning", "kind": "contents", "track": "databases", "slug": "pg-tuning", "category_id": "databases.sql"}
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    docs_dir = ws / "doctree" / "docs"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "VERIFIED_LIBRARY_CATALOG.md").write_text(
+        "| 001 | SQL 활용 | **SQL Cookbook**<br>↳ SQL Cookbook | `9791162245125` | 2022 | `001122334455` |\n",
+        encoding="utf-8",
+    )
+
     reg_path = ref_dir / "registry.yaml"
     reg_path.write_text(
         yaml.safe_dump(
             {
-                "schema_version": 1,
+                "schema_version": 2,
                 "store_root": ".opensource",
-                "catalog_source": "cat.md",
+                "doctree_pointers": {
+                    "category_tree": "doctree/config/category_tree.yaml",
+                    "content_category_map": "doctree/config/content_category_map.yaml",
+                    "local_corpus_map": "doctree/config/local_corpus_map.yaml",
+                    "snapshots_dir": "doctree/snapshots",
+                    "verified_catalog_overlay": "doctree/docs/VERIFIED_LIBRARY_CATALOG.md",
+                },
                 "description": "test",
                 "sources": [
                     {
@@ -136,21 +187,22 @@ def test_render_and_search_all_source_statuses(tmp_path: Path) -> None:
                         "summary": "SQL 표준",
                     }
                 ],
-                "domain_rules": [
-                    {"category": "데이터베이스", "subcategory": "SQL 활용", "sources": ["pg"], "standards": ["iso-sql"]},
-                    {"category": "데이터베이스", "subcategory": "어학", "sources": [], "standards": []},
+                "category_rules": [
+                    {"category_id": "databases.sql", "sources": ["pg"], "standards": ["iso-sql"]},
+                    {"category_id": "databases.empty", "sources": [], "standards": []},
                 ],
             },
             allow_unicode=True,
         ),
         encoding="utf-8",
     )
-    cat_path = ws / "cat.md"
-    cat_path.write_text(_CAT, encoding="utf-8")
 
-    summary = write_reference_indexes(reg_path, cat_path, generated_at="2026-12-10 16:00")
-    assert summary["mapped_books"] == 2
+    summary = write_reference_indexes(reg_path, generated_at="2026-12-10 16:00")
+    assert summary["mapped_items"] == 3
+    assert summary["drive_items"] == 2
+    assert summary["local_corpus_items"] == 1
     assert summary["broken_symlinks"] == ["broken"]
+
     idx_json = json.loads((ref_dir / "index.json").read_text(encoding="utf-8"))
     statuses = {s["slug"]: s["status"] for s in idx_json["sources"]}
     assert statuses == {
@@ -162,8 +214,11 @@ def test_render_and_search_all_source_statuses(tmp_path: Path) -> None:
     md_text = (ref_dir / "OFFICIAL_DOCS_AND_SOURCES.md").read_text(encoding="utf-8")
     assert "PG Docs" in md_text
     assert "ISO SQL" in md_text
+    assert "9791162245125" in md_text
 
-    found = search_reference_hub(load_registry(reg_path), parse_verified_catalog(cat_path), store, "sql")
+    reg_obj = load_registry(reg_path)
+    cats, items, _ = load_doctree_catalog(ws, reg_obj.pointers)
+    found = search_reference_hub(reg_obj, cats, items, store, "sql")
     assert len(found["sources"]) == 1
     assert len(found["standards"]) == 1
-    assert len(found["books"]) == 1
+    assert len(found["items"]) == 2
