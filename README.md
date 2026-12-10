@@ -477,7 +477,7 @@ tips
 
 | 《Code Complete 2판》 장·절 | 핵심 원칙 | `doctree` 적용 내역 |
 |---|---|---|
-| 제5장 구현 설계 (5.2 설계의 계층 / 5.3 응집도와 결합도) & 제6장 클래스 다듬기 (6.6 클래스를 넘어서: 패키지) | 시스템을 높은 응집도와 낮은 결합도를 가진 서브시스템·패키지 단위로 분할하여 인지 복잡도를 낮춘다. | `src/doctree/` 하위를 역할별 6개 패키지(`runtime_env`, `drive_sync`, `content_taxonomy`, `pdf_threat_audit`, `pipeline`, `doctree_cli`)로 분할하고 `tests/`와 1:1 대칭 구성 |
+| 제5장 구현 설계 (5.2 설계의 계층 / 5.3 응집도와 결합도) & 제6장 클래스 다듬기 (6.6 클래스를 넘어서: 패키지) | 시스템을 높은 응집도와 낮은 결합도를 가진 서브시스템·패키지 단위로 분할하여 인지 복잡도를 낮춘다. | `src/doctree/` 하위를 역할별 7개 패키지(`runtime_env`, `drive_sync`, `content_taxonomy`, `pdf_threat_audit`, `pipeline`, `reference_hub`, `doctree_cli`)로 분할하고 `tests/`와 1:1 대칭 구성 |
 | 제7장 고급 루틴 (7.3 좋은 루틴 이름) & 제11장 변수 이름의 힘 (11.1 좋은 이름을 위한 고려 사항 / 11.5 피해야 할 이름) | 모호한 범용 단어(`process`, `handle`, `data`, `config`, `layout`)나 서로 비슷해 헷갈리는 이름을 피하고, 무엇(What)을 다루는지 완전하고 정확하게 서술하는 문제 지향적 이름(Problem-Oriented Name)을 짓는다. | • 설정 파일 3종을 역할이 즉시 드러나도록 [`category_tree.yaml`](config/category_tree.yaml)(`category_tree_file`), [`content_category_map.yaml`](config/content_category_map.example.yaml)(`content_category_map_file`), [`project_layout_profiles.yaml`](config/project_layout_profiles.yaml)(`project_layout_profiles_file`)로 명명<br>• 파이썬 모듈도 [`workspace_settings.py`](src/doctree/runtime_env/workspace_settings.py), [`layout_profile_store.py`](src/doctree/runtime_env/layout_profile_store.py), [`drive_pdf_fetcher.py`](src/doctree/drive_sync/drive_pdf_fetcher.py), [`threat_intel_client.py`](src/doctree/pdf_threat_audit/threat_intel_client.py)로 명명 |
 | 제32장 스스로를 설명하는 코드 (32.2 문서화를 위한 프로그래밍 스타일) | 부가 설명 없이 패키지·파일·심볼 이름과 구조 자체가 문서 역할(Self-Documenting Code)을 수행해야 한다. | 디렉토리 트리와 모듈명만 읽어도 환경 설정·드라이브 스냅샷·분류 검증·PDF 보안 감사·CLI 렌더링 흐름이 드러나도록 구성 |
 
@@ -595,7 +595,7 @@ doctree oss <find|render|check|sync> [OPTIONS]               # 234권 연계 공
 
 ## 8. 4대 외부 경계 선언형 테스트 명세 및 100% 커버리지 검증
 
-단위 테스트 코드만으로는 파악하기 어려운 외부 통신 경계와 종단간(E2E) 시나리오를 4종의 선언형 명세 파일(`.feature`, `.yaml`)로 분리하고, 전 모듈 라인(5,273 Stmts) 및 분기(1,646 Branches) 커버리지 100.00%(`fail_under = 100`)를 강제합니다:
+단위 테스트 코드만으로는 파악하기 어려운 외부 통신 경계와 종단간(E2E) 시나리오를 4종의 선언형 명세 파일(`.feature`, `.yaml`)로 분리하고, 전 모듈 라인(6,352 Stmts) 및 분기(1,896 Branches) 커버리지 100.00%(`fail_under = 100`)를 강제합니다:
 
 | 4대 외부 통신·입출력 경계 (`ExternalBoundary`) | 프로세스 외부 통신 상대 및 주고받는 데이터 | 선언형 명세 및 검증 테스트 |
 |---|---|---|
@@ -606,7 +606,7 @@ doctree oss <find|render|check|sync> [OPTIONS]               # 234권 연계 공
 | *(참고)* 프로세스 내부 도메인 로직 결합<br>*(In-Memory Component Integration)* | 외부 경계를 통해 메모리로 읽어들인 `dict`/`dataclass` 객체를 프로세스 내부에서 `Diff → Linter → Classifier → Tree Renderer` 순으로 결합 | • [doctree_workflows.feature](tests/doctree_cli/doctree_workflows.feature) (`pytest-bdd` 한글 Gherkin 시나리오 5건 실행 및 전 모듈 라인·분기 커버리지 100.00% 강제) |
 
 ```bash
-# 1) 전체 테스트 피라미드(322개: Unit + Integration + BDD + E2E) 및 라인·분기(Branch) 커버리지 100% 검증
+# 1) 전체 테스트 피라미드(349개: Unit + Integration + BDD + E2E) 및 라인·분기(Branch) 커버리지 100% 검증
 .venv/bin/python -m pytest --cov=doctree --cov-branch --cov-report=term-missing
 
 # 2) 외부 경계 통합(Integration) 및 실제 CLI 바이너리 E2E 테스트만 단독 실행
