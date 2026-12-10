@@ -147,7 +147,7 @@ doctree/
 │   ├── local_corpus_map.yaml                            # 로컬 비-드라이브 코퍼스(법령·국가기준·용어집) 및 버전 고정 오픈소스(.opensource) ➔ category_id 배정표
 │   └── project_layout_profiles.yaml                     # 로컬 워크스페이스 프로젝트 프로필(handcrafted/toolchain) 규격 (project_layout_profiles_file)
 │
-├── snapshots/                                           # 일별 드라이브 스냅샷 원장 (.gitignore 대상 — 개인 메타데이터 보호)
+├── snapshots/                                           # 일별 드라이브 스냅샷 Record (.gitignore 대상 — 개인 메타데이터 보호)
 │   ├── YYYY-MM-DD.json                                  # 실행 시점의 전체 PDF 메타데이터 스냅샷 (같은 날 재실행 시 덮어씀)
 │   ├── .vt_cache.json                                   # SHA-256 해시별 위협 인텔리전스 조회 결과 로컬 캐시
 │   └── .local_contents_cache.json                       # 로컬 워크스페이스 */contents/*.pdf 고속 스캔용 SHA-256 해시 캐시 (Step 1)
