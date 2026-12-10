@@ -38,6 +38,7 @@ from doctree.content_taxonomy.snippet_registry import (
     sync_snippet_registry,
     verify_snippet,
 )
+from doctree.doctree_cli.oss_cli_handlers import register_oss_subparser
 from doctree.doctree_cli.terminal_tree_renderer import (
     console,
     format_classification_summary,
@@ -51,6 +52,7 @@ from doctree.drive_sync.contents_organizer import (
     resolve_project_dir,
 )
 from doctree.drive_sync.drive_pdf_fetcher import DriveListError, GoogleDriveManager
+from doctree.drive_sync.local_corpus_auditor import discover_and_sync_local_corpus_map
 from doctree.drive_sync.snapshot_diff_tracker import (
     KST,
     change_summary,
@@ -64,6 +66,20 @@ from doctree.drive_sync.workspace_sync_engine import (
     format_sync_report,
     pull_drive_pdf_to_project,
     scan_workspace_contents,
+)
+from doctree.drive_sync.workspace_tree_auditor import (
+    ALL_HANDCRAFTED_TRACKS,
+    MissingPullItem,
+    MissingPullOptions,
+    TreeAuditInputs,
+    audit_workspace_book_tree,
+    execute_missing_pulls,
+    format_missing_pull_plan,
+    format_self_check_report,
+    format_toolcall_stamp,
+    format_tree_audit_report,
+    plan_missing_pulls,
+    run_tree_auditor_self_check,
 )
 from doctree.pdf_threat_audit.pdf_page_ingestor import parse_pdf_to_content_data
 from doctree.pdf_threat_audit.threat_intel_client import audit_drive_records, audit_local_pdfs
@@ -99,6 +115,12 @@ from doctree.runtime_env.layout_profile_store import (
     remove_layout_items,
     set_layout_field,
 )
+from doctree.runtime_env.project_resetter import (
+    ScaffoldResetOptions,
+    apply_scaffold_reset,
+    format_scaffold_reset_plan,
+    plan_scaffold_reset,
+)
 from doctree.runtime_env.project_scaffolder import scaffold_project, verify_project_scaffold
 from doctree.runtime_env.track_manifest import load_track_manifest
 from doctree.runtime_env.workspace_settings import (
@@ -107,6 +129,7 @@ from doctree.runtime_env.workspace_settings import (
     GOOGLE_DRIVE_FOLDER_ID,
     GOOGLE_SERVICE_ACCOUNT_FILE,
     LOCAL_CONTENTS_CACHE_FILE,
+    LOCAL_CORPUS_MAP_FILE,
     PROJECT_LAYOUT_PROFILES_FILE,
     SNAPSHOTS_DIR,
     VIRUSTOTAL_API_KEY,
@@ -333,17 +356,68 @@ def _run_track_audit(paths: Sequence[Path]) -> bool:
     return has_track_failure
 
 
+def _load_tree_catalog_maps(args: argparse.Namespace) -> tuple[tuple[str, ...], dict[str, str]]:
+    cat_tree = Path(args.category_tree or CATEGORY_TREE_FILE)
+    cat_map = Path(args.content_map or CONTENT_CATEGORY_MAP_FILE)
+    catalog = load_catalog(cat_tree, cat_map)
+    sub_ids = tuple(sub.id for cat in catalog.categories for sub in cat.subcategories)
+    assigns = {a.file_id: a.category_id for a in catalog.assignments}
+    return sub_ids, assigns
+
+
+def _run_self_check_audit() -> int:
+    ok, results = run_tree_auditor_self_check()
+    console.print(format_self_check_report(ok, results), markup=False, highlight=False, soft_wrap=True, end="")
+    return 0 if ok else 1
+
+
+def _resolve_local_corpus_map_for_audit(args: argparse.Namespace) -> Path | None:
+    explicit = getattr(args, "local_corpus_map", None)
+    if explicit is not None:
+        return Path(explicit)
+    default_map = Path(LOCAL_CORPUS_MAP_FILE)
+    if getattr(args, "workspace_dir", None) is None and default_map.is_file():
+        return default_map
+    return None
+
+
+def _run_tree_audit_phase(args: argparse.Namespace, records: Sequence[Any], snapshots_dir: Path) -> bool:
+    ws_dir = Path(args.workspace_dir or WORKSPACE_DIR)
+    cache_file = _resolve_cache_file(args, snapshots_dir)
+    sub_ids, assigns = _load_tree_catalog_maps(args)
+    corpus_map = _resolve_local_corpus_map_for_audit(args)
+    inputs = TreeAuditInputs(
+        records=tuple(records),
+        subcategory_ids=sub_ids,
+        assignments_by_id=assigns,
+        workspace_dir=ws_dir,
+        cache_path=cache_file,
+        fast_mode=bool(getattr(args, "fast", False)),
+        local_corpus_map_path=corpus_map,
+    )
+    tree_report = audit_workspace_book_tree(inputs)
+    stamp = format_toolcall_stamp(tree_report, len(sub_ids))
+    console.print(stamp + format_tree_audit_report(tree_report), markup=False, highlight=False, soft_wrap=True, end="")
+    return not tree_report.is_clean
+
+
 @_boundary_guarded(BoundaryKind.FILESYSTEM)
 def cmd_audit(args: argparse.Namespace) -> int:  # ---- 11
-    """드라이브 스냅샷(SHA-256) 및 로컬 contents/*.pdf 보안·무결성 점검을 수행한다."""
+    """드라이브 스냅샷(SHA-256), 로컬 contents/*.pdf 보안·무결성 및 category_tree.yaml 분류 그래프 정합성을 점검한다."""
+    if args.self_check:
+        return _run_self_check_audit()
     snapshots_dir = Path(args.snapshots_dir or SNAPSHOTS_DIR)
+    records = _resolve_snapshot_records(args.snapshot, snapshots_dir, required=False)
+    if args.tree and args.fast:
+        failed = _run_tree_audit_phase(args, records, snapshots_dir)
+        return 1 if args.strict and failed else 0
     api_key = args.vt_api_key if args.vt_api_key is not None else (VIRUSTOTAL_API_KEY or None)
     cache_path = Path(args.vt_cache or VT_CACHE_FILE)
 
-    records = _resolve_snapshot_records(args.snapshot, snapshots_dir, required=False)
     vt_checked, vt_flagged = audit_drive_records(records, api_key=api_key, cache_path=cache_path)
 
-    roots = list(args.paths) if args.paths else discover_workspace_content_dirs(WORKSPACE_DIR)
+    ws_root = Path(args.workspace_dir or WORKSPACE_DIR)
+    roots = list(args.paths) if args.paths else discover_workspace_content_dirs(ws_root)
     local_audits = audit_local_pdfs(roots, api_key=api_key, cache_path=cache_path)
     local_flagged = [a for a in local_audits if not a.is_safe]
 
@@ -371,9 +445,9 @@ def cmd_audit(args: argparse.Namespace) -> int:  # ---- 11
         )
 
     track_failed = _run_track_audit(roots) if args.track else False
-    if args.strict and (vt_flagged or local_flagged or track_failed):
-        return 1
-    return 0
+    tree_failed = _run_tree_audit_phase(args, records, snapshots_dir) if args.tree else False
+    has_failure = bool(vt_flagged or local_flagged or track_failed or tree_failed)
+    return 1 if args.strict and has_failure else 0
 
 
 @_boundary_guarded(BoundaryKind.TAXONOMY)
@@ -421,6 +495,27 @@ def _resolve_cache_file(args: argparse.Namespace, snapshots_dir: Path) -> Path:
     return Path(LOCAL_CONTENTS_CACHE_FILE)
 
 
+def _sync_local_corpus_phase(args: argparse.Namespace, ws_dir: Path, matched_groups: Sequence[Any]) -> None:
+    matched_dirs = frozenset(
+        f"{parts[0]}/{normalize_nfc(parts[2])}"
+        for grp in matched_groups
+        for le in grp.local_entries
+        if len(parts := Path(le.relative_path).parts) >= 3 and parts[1] == "contents"
+    )
+    corpus_map_path = Path(getattr(args, "local_corpus_map", None) or LOCAL_CORPUS_MAP_FILE)
+    synced = discover_and_sync_local_corpus_map(
+        ws_dir,
+        matched_dirs,
+        ALL_HANDCRAFTED_TRACKS,
+        corpus_map_path,
+    )
+    console.print(
+        f"🗂️ 로컬 코퍼스·오픈소스 매핑 동기화 완료: {len(synced)}건 ➔ {corpus_map_path}",
+        markup=False,
+        soft_wrap=True,
+    )
+
+
 @_boundary_guarded(BoundaryKind.FILESYSTEM)
 def cmd_sync(args: argparse.Namespace) -> int:  # ---- 13
     """Step 1: 드라이브 스냅샷(SHA-256)과 로컬 워크스페이스 contents/(SHA-256)의 3-Way 정합성을 판별한다."""
@@ -437,16 +532,64 @@ def cmd_sync(args: argparse.Namespace) -> int:  # ---- 13
     )
     report = format_sync_report(comparison, len(records), len(local_entries))
     console.print(report, markup=False, highlight=False, soft_wrap=True, end="")
+    if getattr(args, "sync_corpus", False):
+        _sync_local_corpus_phase(args, ws_dir, comparison.matched)
+    return 0
+
+
+def _validate_pull_mode_args(args: argparse.Namespace) -> None:
+    if args.missing:
+        if args.query or args.project:
+            raise ClassificationError("--missing 모드에서는 개별 query/project 인자를 함께 지정할 수 없습니다.")
+        return
+    if args.apply or args.track:
+        raise ClassificationError("--apply 및 --track 옵션은 --missing 모드에서만 사용할 수 있습니다.")
+    if not args.query or not args.project:
+        raise ClassificationError("내려받을 도서 검색어(query)와 대상 프로젝트(project)를 모두 지정하거나 --missing을 사용하세요.")
+
+
+def _print_missing_pull_progress(idx: int, total: int, item: MissingPullItem) -> None:
+    mib = item.size_bytes / (1024**2)
+    console.print(
+        f"  ⬇️ [{idx}/{total}] {item.name} ({mib:.1f} MiB) ➔ {item.dest_rel_path}",
+        markup=False,
+        soft_wrap=True,
+    )
+
+
+def _run_missing_pull(
+    args: argparse.Namespace,
+    records: Sequence[Any],
+    ws_dir: Path,
+    cache_file: Path,
+) -> int:
+    _, assigns = _load_tree_catalog_maps(args)
+    opts = MissingPullOptions(
+        workspace_dir=ws_dir,
+        cache_path=cache_file,
+        track_filter=args.track,
+        on_progress=_print_missing_pull_progress if args.apply else None,
+    )
+    plan = plan_missing_pulls(records, assigns, options=opts)
+    if args.apply and plan.items:
+        drive = build_drive()
+        if not drive.service:
+            raise DriveAuthError(AUTH_MISSING_MESSAGE)
+        execute_missing_pulls(drive, records, plan, options=opts)
+    console.print(format_missing_pull_plan(plan, applied=args.apply), markup=False, highlight=False, soft_wrap=True, end="")
     return 0
 
 
 @_boundary_guarded(BoundaryKind.FILESYSTEM)
 def cmd_pull(args: argparse.Namespace) -> int:  # ---- 14
-    """Step 1: 드라이브 스냅샷에서 도서를 찾아 특정 로컬 프로젝트의 contents/(및 하위 경로) 폴더로 내려받는다."""
+    """Step 1: 드라이브 스냅샷에서 단일 도서 또는 미배치 도서 전체(--missing)를 담당 트랙 contents/로 내려받는다."""
+    _validate_pull_mode_args(args)
     snapshots_dir = Path(args.snapshots_dir or SNAPSHOTS_DIR)
     ws_dir = Path(args.workspace_dir or WORKSPACE_DIR)
     cache_file = _resolve_cache_file(args, snapshots_dir)
     records = _resolve_snapshot_records(args.snapshot, snapshots_dir)
+    if args.missing:
+        return _run_missing_pull(args, records, ws_dir, cache_file)
     drive = build_drive()
     if not drive.service:
         raise DriveAuthError(AUTH_MISSING_MESSAGE)
@@ -471,13 +614,22 @@ def cmd_pull(args: argparse.Namespace) -> int:  # ---- 14
 
 @_boundary_guarded(BoundaryKind.FILESYSTEM)
 def cmd_organize(args: argparse.Namespace) -> int:
-    """contents/ 바로 아래 놓인 PDF를 contents/<도서명>/<도서명>.pdf 구조로 정리한다."""
+    """contents/ 내 PDF를 contents/<도서명>/<도서명>.pdf 1단계 평탄 구조로 정리한다."""
     ws_dir = Path(args.workspace_dir or WORKSPACE_DIR)
     if args.apply:
         cache_file = Path(args.cache_file or LOCAL_CONTENTS_CACHE_FILE)
-        plan = apply_contents_relocation(args.project, workspace_dir=ws_dir, cache_path=cache_file)
+        plan = apply_contents_relocation(
+            args.project,
+            workspace_dir=ws_dir,
+            cache_path=cache_file,
+            flatten_nested=args.flatten,
+        )
     else:
-        plan = plan_contents_relocation(args.project, workspace_dir=ws_dir)
+        plan = plan_contents_relocation(
+            args.project,
+            workspace_dir=ws_dir,
+            flatten_nested=args.flatten,
+        )
     report = format_relocation_plan(plan, applied=args.apply)
     console.print(report, markup=False, highlight=False, soft_wrap=True, end="")
     return 0
@@ -534,10 +686,33 @@ def cmd_ocr(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_scaffold_reset(args: argparse.Namespace, layout_path: Path) -> int:
+    opts = ScaffoldResetOptions(
+        layout_file=layout_path,
+        target_lang=args.lang,
+        workspace_dir=Path(args.workspace_dir or WORKSPACE_DIR),
+    )
+    runner = apply_scaffold_reset if args.apply else plan_scaffold_reset
+    plan = runner(args.profile, args.path, options=opts)
+    report = format_scaffold_reset_plan(plan, applied=args.apply)
+    console.print(report, markup=False, highlight=False, soft_wrap=True, end="")
+    return 0
+
+
+def _validate_scaffold_mode_flags(args: argparse.Namespace) -> None:
+    if args.check and args.reset:
+        raise ClassificationError("--check와 --reset은 함께 사용할 수 없습니다.")
+    if args.apply and not args.reset:
+        raise ClassificationError("--apply는 --reset 모드에서만 사용할 수 있습니다.")
+
+
 @_boundary_guarded(BoundaryKind.TAXONOMY)
 def cmd_scaffold(args: argparse.Namespace) -> int:  # ---- 15
-    """Step 2: 로컬 프로젝트를 지정한 레이아웃 프로필(handcrafted/toolchain) 구조로 강제 생성 및 보정한다."""
+    """Step 2: 로컬 프로젝트를 지정한 레이아웃 프로필(handcrafted/toolchain) 구조로 강제 생성·보정·초기화한다."""
+    _validate_scaffold_mode_flags(args)
     layout_path = Path(args.file or PROJECT_LAYOUT_PROFILES_FILE)
+    if args.reset:
+        return _run_scaffold_reset(args, layout_path)
     if args.check:
         ok, missing = verify_project_scaffold(
             args.profile,
@@ -855,7 +1030,7 @@ _ROOT_DESCRIPTION = """\
 📚 doctree — 구글 드라이브 & 로컬 기술 도서 PDF 스냅샷·분류·레이아웃 규격·보안 감사 CLI
 
 원본 PDF를 내려받지 않고 Google Drive 메타데이터(file_id, SHA-256, 폴더 경로, 용량)만 수집해
-일별 불변 스냅샷(snapshots/YYYY-MM-DD.json)으로 기록하고, 16개 대분야·55개 세부분야 고정 분류 체계 검증,
+일별 불변 스냅샷(snapshots/YYYY-MM-DD.json)으로 기록하고, 18개 대분야·81개 세부분야 고정 분류 체계 검증,
 다일차 변경 추적(Diff), 중복·파일명 린팅, 프로젝트 레이아웃 프로필 입출력, 다운로드 전·후 이중 PDF 보안 감사,
 그리고 로컬 워크스페이스 4단계 파이프라인(동기화 ➔ 스캐폴딩 ➔ 페이지별 파싱·검증 ➔ 실습 Kata 생성)을 수행합니다.\
 """
@@ -867,39 +1042,42 @@ _ROOT_EPILOG = """\
   doctree auth                                         # 최초 OAuth 2.0 로그인 및 token.json 발급
   doctree status                                       # 구글 드라이브 계정·스토리지 사용량 대시보드 확인
   doctree update [--strict]                            # 드라이브 조회 ➔ 분류·린팅·VT 감사 ➔ 스냅샷 원자적 저장
-  doctree classify [--strict] [--snapshot PATH]        # 오프라인 16대 분야 분류 트리 및 [미분류·검토 대기] 출력
-  doctree audit [--strict] [PATHS...]                  # 스냅샷 SHA-256 해시 평판 + 로컬 PDF 헤더/EOF/위험 태그 점검
-  doctree layout get [PROFILE] [FIELD] [--format ...]  # 레이아웃 프로필(handcrafted/research/toolchain) 조회
+  doctree classify [--strict] [--snapshot PATH]        # 오프라인 18대 분야 분류 트리 및 [미분류·검토 대기] 출력
+  doctree audit [--strict] [--track] [--tree|--self-check] [PATHS...] # 해시·위험 태그·트랙 IR·category_tree.yaml 분류 그래프 점검
+  doctree layout get [PROFILE] [FIELD] [--format ...]  # 레이아웃 프로필(handcrafted/toolchain) 조회
   doctree layout set|add|remove <PROFILE> <FIELD> ...  # 레이아웃 프로필 필드 원자적 갱신·항목 추가/제거
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 🚀 [2] Step 1~4 로컬 학습 프로젝트 파이프라인 워크플로
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
   [Step 1] 도서 동기화 및 다운로드 (sync / pull)
-    doctree sync [--workspace-dir DIR]                 # 드라이브 스냅샷 ⟷ 로컬 */contents/*.pdf 3-Way 정합성 대조
-    doctree pull <QUERY> <PROJECT>                     # 파일 ID·해시·제목 키워드로 로컬 <PROJECT>/contents/에 다운로드
-    doctree organize <PROJECT> [--apply]               # contents/*.pdf 를 contents/<도서명>/<도서명>.pdf 로 폴더 정리
+    doctree sync [--workspace-dir DIR] [--sync-corpus] # 드라이브 스냅샷 ⟷ 로컬 */contents/*.pdf 대조 및 로컬 코퍼스 동기화
+    doctree pull <QUERY> <PROJECT> | --missing [--apply] # 단일 도서 또는 미배치 도서 전체를 담당 트랙 contents/에 배치
+    doctree organize <PROJECT> [--flatten] [--apply]   # contents/ 내 PDF를 contents/<도서명>/<도서명>.pdf 1단계 평탄화
     doctree ocr <PROJECT> [BOOK] [--status|--search]   # Apple Vision OCR 실행 · 진행 현황 집계 · 검색 · 마크다운 내보내기
     doctree vlm <PROJECT> <BOOK> [--force]             # Stage 1-B(.vlm.txt) ➔ Stage 2(.md) 2단 VLM 정제
     doctree validate <PROJECT> [BOOK] [--lang ...]     # content_data/*.txt IR 스키마 · 언어 구문 무결성 검증
     doctree migrate <SOURCE_DIR> [--output-dir DIR]    # 레거시 .py 모듈 ➔ 통합 섹션형 .txt IR 일괄 마이그레이션
 
-  [Step 2] 프로젝트 표준 구조 강제 (scaffold)
-    doctree scaffold handcrafted <PATH>                # contents/, content_data/, practice/, scripts/*.sh, .gitignore 생성
+  [Step 2] 프로젝트 표준 구조 강제 및 순수 뼈대 초기화 (scaffold)
+    doctree scaffold handcrafted <PATH> [--overwrite]  # contents/, content_data/, practice/, scripts/*.sh, .gitignore 생성
     doctree scaffold handcrafted <PATH> --check        # 파일 생성 없이 레이아웃 프로필 규격 충족 여부만 검증
+    doctree scaffold handcrafted <PATH> --reset [--apply] # 비표준 항목·파생물을 비우고 순수 뼈대 + contents/ 원본만 보존
 
   [Step 3] 페이지별 PDF 파싱 및 5대 동일성 기계 검증 (parse)
     doctree parse <TARGET> --verify --strict           # 페이지별 .md + 크롭 .png + DOT .svg 추출 및 원본 대조 검증
 
-  [Step 4] 장·절별 실습(Kata) 및 테스트 프레임워크 생성 (practice)
+  [Step 4] 장·절별 실습(Kata) · 테스트 및 스니펫 프레임워크 (practice / snippet)
     doctree practice <TARGET> [--lang py|cpp|java|sql] # content_data/ 기반 practice/<도서>/<장>/<절>/ 과제 생성
+    doctree snippet [--path DIR] [--list|--verify ...] # [[snippet]] / @snippet 추출·해시 검증 및 블로그 내보내기
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 🗂️ [3] 핵심 설정 파일 및 산출물 경로
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  • config/category_tree.yaml            : 16개 대분야·55개 세부분야 고정 분류 트리 (단일 진실 공급원)
+  • config/category_tree.yaml            : 18개 대분야·81개 세부분야 고정 분류 트리 (단일 진실 공급원)
   • config/content_category_map.yaml     : Google Drive file_id ➔ 세부분야 category_id 명시적 배정표
-  • config/project_layout_profiles.yaml  : 프로젝트 유형별(handcrafted/research/toolchain) 디렉토리·필수 파일 규격
+  • config/local_corpus_map.yaml         : 로컬 법령·기준·용어집·배포 버전 오픈소스 ➔ category_id 배정표
+  • config/project_layout_profiles.yaml  : 프로젝트 유형별(handcrafted/toolchain) 디렉토리·필수 파일 규격
   • snapshots/YYYY-MM-DD.json            : KST 기준 일별 드라이브 PDF 메타데이터 불변 스냅샷 (.gitignore 대상)
 
 💡 특정 명령어의 상세 옵션과 예시는 `doctree help <command>` 또는 `doctree <command> --help`로 확인하세요.
@@ -927,6 +1105,43 @@ def cmd_help(args: argparse.Namespace) -> int:
         end="",
     )
     return 0
+
+
+def _register_audit_subparser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    p_audit = subparsers.add_parser(
+        "audit",
+        help="드라이브 스냅샷(SHA-256), 로컬 contents/*.pdf 보안·무결성 및 category_tree.yaml 분류 그래프 점검",
+        description=(
+            "원격 드라이브 스냅샷의 SHA-256 해시 평판(VirusTotal API v3 / 로컬 캐시),\n"
+            "로컬 워크스페이스(*/contents/*.pdf) 파일의 %PDF- 헤더·%%EOF 마커·6대 위험 실행 태그,\n"
+            "그리고 --tree [--fast] 지정 시 category_tree.yaml 분류 그래프 정합성 검사 및 자가진단(--self-check)을 수행합니다."
+        ),
+        epilog=(
+            "사용 예시:\n"
+            "  doctree audit                                        # 최신 스냅샷 + 워크스페이스 전체 contents/*.pdf 점검\n"
+            "  doctree audit --tree --fast --strict                 # 해시 캐시 기반 고속(0.2초) category_tree.yaml 정합성 점검\n"
+            "  doctree audit --tree --track --strict                # 보안 감사 + 트랙 스캐폴드 + 분류 그래프 전수 검증\n"
+            "  doctree audit --self-check                           # 결함 주입 기반 검증기 자가진단(9종 시나리오) 실행"
+        ),
+        formatter_class=DoctreeHelpFormatter,
+    )
+    p_audit.add_argument("paths", nargs="*", type=Path, help="점검할 로컬 PDF 파일 또는 디렉터리 (생략 시 워크스페이스 전체 contents/)")
+    p_audit.add_argument("--snapshot", type=Path, default=None, help="점검할 스냅샷 JSON 경로 (생략 시 최신 스냅샷)")
+    p_audit.add_argument("--snapshots-dir", type=Path, default=None, help="스냅샷 디렉터리")
+    p_audit.add_argument("--workspace-dir", type=Path, default=None, help="로컬 워크스페이스 루트 디렉터리")
+    p_audit.add_argument("--cache-file", type=Path, default=None, help="로컬 해시 캐시 파일 경로")
+    p_audit.add_argument("--category-tree", dest="category_tree", type=Path, default=None, help="고정 분류 트리 YAML")
+    p_audit.add_argument("--content-map", dest="content_map", type=Path, default=None, help="Drive 파일 ID별 분류 배정 YAML")
+    p_audit.add_argument("--local-corpus-map", dest="local_corpus_map", type=Path, default=None, help="로컬 코퍼스·오픈소스 분류 배정 YAML")
+    p_audit.add_argument("--vt-api-key", type=str, default=None, help="VirusTotal API 키 (기본: 환경변수 VIRUSTOTAL_API_KEY)")
+    p_audit.add_argument("--vt-cache", type=Path, default=None, help="VirusTotal SHA-256 결과 캐시 파일 경로")
+    p_audit.add_argument("--strict", action="store_true", help="위협/손상/구조 위반 발견 시 종료 코드 1 반환")
+    p_audit.add_argument("--track", action="store_true", help="대상 경로의 .doctree-track.yaml 스캐폴드·IR 검증도 함께 수행")
+    p_audit.add_argument("--tree", action="store_true", help="category_tree.yaml 분류 그래프 및 1단계 평탄 구조 정합성 검사")
+    p_audit.add_argument("--fast", action="store_true", help="--tree 모드에서 해시 캐시 기반 고속(0.2초) 그래프 정합성 검사만 수행")
+    p_audit.add_argument("--self-check", action="store_true", help="격리 샌드박스에 8종 고의 결함을 주입해 검증기 포착 능력 자가 증명")
+    p_audit.set_defaults(func=cmd_audit)
+    return p_audit
 
 
 def _register_core_subparsers(
@@ -980,7 +1195,7 @@ def _register_core_subparsers(
         help="고정 분류표로 로컬 스냅샷 검토 (터미널 출력)",
         description=(
             "네트워크나 Google Drive API를 호출하지 않고 로컬 스냅샷(snapshots/YYYY-MM-DD.json)과\n"
-            "config/{category_tree,content_category_map}.yaml만을 대조하여 16개 대분야·55개 세부분야 트리와\n"
+            "config/{category_tree,content_category_map}.yaml만을 대조하여 18개 대분야·81개 세부분야 트리와\n"
             "[미분류·검토 대기] 목록을 터미널에 출력합니다."
         ),
         epilog=(
@@ -1047,31 +1262,7 @@ def _register_core_subparsers(
     )
     p_update.add_argument("--strict", action="store_true", help="미분류 콘텐츠가 있으면 실패하고 스냅샷을 저장하지 않음")
     p_update.set_defaults(func=cmd_update)
-
-    p_audit = subparsers.add_parser(
-        "audit",
-        help="드라이브 스냅샷(SHA-256) 및 로컬 contents/*.pdf 보안·무결성 점검",
-        description=(
-            "원격 드라이브 스냅샷의 SHA-256 해시 평판(VirusTotal API v3 / 로컬 캐시)과\n"
-            "로컬 워크스페이스(*/contents/*.pdf) 파일의 %PDF- 헤더, %%EOF 종료 마커,\n"
-            "6대 위험 실행 태그(/JavaScript, /JS, /Launch, /EmbeddedFiles, /RichMedia, /XFA)를 전수 점검합니다."
-        ),
-        epilog=(
-            "사용 예시:\n"
-            "  doctree audit                                        # 최신 스냅샷 + 워크스페이스 전체 contents/*.pdf 점검\n"
-            "  doctree audit --strict                               # 위협 또는 손상 PDF 발견 시 종료 코드 1 반환\n"
-            "  doctree audit ../databases/contents/book.pdf --strict"
-        ),
-        formatter_class=DoctreeHelpFormatter,
-    )
-    p_audit.add_argument("paths", nargs="*", type=Path, help="점검할 로컬 PDF 파일 또는 디렉터리 (생략 시 워크스페이스 전체 contents/)")
-    p_audit.add_argument("--snapshot", type=Path, default=None, help="점검할 스냅샷 JSON 경로 (생략 시 최신 스냅샷)")
-    p_audit.add_argument("--snapshots-dir", type=Path, default=None, help="스냅샷 디렉터리")
-    p_audit.add_argument("--vt-api-key", type=str, default=None, help="VirusTotal API 키 (기본: 환경변수 VIRUSTOTAL_API_KEY)")
-    p_audit.add_argument("--vt-cache", type=Path, default=None, help="VirusTotal SHA-256 결과 캐시 파일 경로")
-    p_audit.add_argument("--strict", action="store_true", help="위협/손상 파일 발견 시 종료 코드 1 반환")
-    p_audit.add_argument("--track", action="store_true", help="대상 경로의 .doctree-track.yaml 스캐폴드·IR 검증도 함께 수행")
-    p_audit.set_defaults(func=cmd_audit)
+    p_audit = _register_audit_subparser(subparsers)
 
     return {
         ("help",): p_help,
@@ -1176,6 +1367,41 @@ def _register_layout_subparsers(
     }
 
 
+def _register_pull_subparser(subparsers: argparse._SubParsersAction) -> argparse.ArgumentParser:
+    p_pull = subparsers.add_parser(
+        "pull",
+        help="드라이브의 단일 도서 또는 미배치 도서 전체(--missing)를 로컬 트랙 contents/로 내려받기",
+        description=(
+            "[Step 1] 드라이브 스냅샷에서 단일 도서(<query> <project>)를 내려받거나,\n"
+            "--missing [--apply] 지정 시 55개 세부분야-15개 트랙 매핑표를 따라 미배치 도서 전체를\n"
+            "<트랙>/contents/<도서명>/<도서명>.pdf 정준 경로로 배정·다운로드하고 SHA-256 무결성을 검증합니다."
+        ),
+        epilog=(
+            "사용 예시:\n"
+            "  doctree pull \"친절한 SQL 튜닝\" databases\n"
+            "  doctree pull --missing                               # 미배치 도서 전체의 트랙별 배정 미리보기(Dry-run)\n"
+            "  doctree pull --missing --track databases --apply     # 특정 트랙 미배치 도서만 다운로드\n"
+            "  doctree pull --missing --apply                       # 미배치 도서 전체 일괄 다운로드 및 해시 검증"
+        ),
+        formatter_class=DoctreeHelpFormatter,
+    )
+    p_pull.add_argument("query", nargs="?", default=None, help="내려받을 도서의 Drive 파일 ID, SHA-256 해시 또는 도서명 키워드")
+    p_pull.add_argument("project", nargs="?", default=None, help="배치할 로컬 프로젝트 (contents/<도서 파일명>/ 자동 생성)")
+    p_pull.add_argument("--missing", action="store_true", help="로컬에 없는 드라이브 도서 전체를 분류 트리 매핑 트랙으로 배정(기본: Dry-run)")
+    p_pull.add_argument("--apply", action="store_true", help="--missing 모드에서 실제 다운로드 및 해시 캐시 갱신 실행")
+    p_pull.add_argument("--track", default=None, help="--missing 모드에서 특정 트랙(예: databases)만 필터링")
+    p_pull.add_argument("--subdir", default=None, help="contents/ 아래 배치할 하위 디렉터리 경로 (단일 pull 전용)")
+    p_pull.add_argument("--output-name", default=None, help="저장할 파일명 (단일 pull 전용)")
+    p_pull.add_argument("--snapshot", type=Path, default=None, help="참조할 스냅샷 JSON 경로 (생략 시 최신 스냅샷)")
+    p_pull.add_argument("--snapshots-dir", type=Path, default=None, help="스냅샷 디렉터리")
+    p_pull.add_argument("--workspace-dir", type=Path, default=None, help="워크스페이스 루트 디렉터리")
+    p_pull.add_argument("--cache-file", type=Path, default=None, help="로컬 해시 캐시 파일 경로")
+    p_pull.add_argument("--category-tree", dest="category_tree", type=Path, default=None, help="고정 분류 트리 YAML")
+    p_pull.add_argument("--content-map", dest="content_map", type=Path, default=None, help="Drive 파일 ID별 분류 배정 YAML")
+    p_pull.set_defaults(func=cmd_pull)
+    return p_pull
+
+
 def _register_pipeline_subparsers(  # ---- 19
     subparsers: argparse._SubParsersAction,
 ) -> dict[tuple[str, ...], argparse.ArgumentParser]:
@@ -1197,53 +1423,38 @@ def _register_pipeline_subparsers(  # ---- 19
     p_sync.add_argument("--snapshots-dir", type=Path, default=None, help="스냅샷 디렉터리")
     p_sync.add_argument("--workspace-dir", type=Path, default=None, help="로컬 프로젝트들을 탐색할 워크스페이스 루트")
     p_sync.add_argument("--cache-file", type=Path, default=None, help="로컬 contents/ 해시 캐시 파일 경로 (기본: snapshots/.local_contents_cache.json)")
+    p_sync.add_argument("--sync-corpus", action="store_true", help="비-드라이브 로컬 코퍼스(contents/) 및 .opensource/ 매핑을 local_corpus_map.yaml에 동기화")
+    p_sync.add_argument("--local-corpus-map", dest="local_corpus_map", type=Path, default=None, help="동기화할 local_corpus_map.yaml 저장 경로")
     p_sync.set_defaults(func=cmd_sync)
-
-    p_pull = subparsers.add_parser(
-        "pull",
-        help="드라이브의 원하는 PDF를 특정 로컬 프로젝트의 contents/로 내려받기",
-        description=(
-            "[Step 1] 드라이브 스냅샷에서 파일 ID, SHA-256 해시 또는 제목 키워드로 도서를 찾아\n"
-            "로컬 프로젝트의 contents/<도서 파일명>/ 디렉토리(하위 경로 미지정 시 자동 생성)로 내려받고 SHA-256 무결성을 검증합니다."
-        ),
-        epilog=(
-            "사용 예시:\n"
-            "  doctree pull \"친절한 SQL 튜닝\" databases\n"
-            "  doctree pull \"토비의 스프링\" handcrafted-java/spring/01_toby_spring\n"
-            "  doctree pull 1ZyXwVuTsRqPoNmLkJiHgFeDcBa543210 databases --subdir tuning --output-name sql-tuning.pdf"
-        ),
-        formatter_class=DoctreeHelpFormatter,
-    )
-    p_pull.add_argument("query", help="내려받을 도서의 Drive 파일 ID, SHA-256 해시 또는 도서명 키워드")
-    p_pull.add_argument("project", help="배치할 로컬 프로젝트 (contents/<도서 파일명>/ 자동 생성) 또는 <프로젝트>/<하위 경로>")
-    p_pull.add_argument("--subdir", default=None, help="contents/ 아래 배치할 하위 디렉터리 경로 (생략 시 도서 파일명 디렉터리)")
-    p_pull.add_argument("--output-name", default=None, help="저장할 파일명 (생략 시 드라이브 원본 파일명)")
-    p_pull.add_argument("--snapshot", type=Path, default=None, help="참조할 스냅샷 JSON 경로 (생략 시 최신 스냅샷)")
-    p_pull.add_argument("--snapshots-dir", type=Path, default=None, help="스냅샷 디렉터리")
-    p_pull.add_argument("--workspace-dir", type=Path, default=None, help="워크스페이스 루트 디렉터리")
-    p_pull.add_argument("--cache-file", type=Path, default=None, help="로컬 해시 캐시 파일 경로")
-    p_pull.set_defaults(func=cmd_pull)
+    p_pull = _register_pull_subparser(subparsers)
 
     p_scaffold = subparsers.add_parser(
         "scaffold",
-        help="로컬 프로젝트 디렉토리·필수 파일·실행 스크립트를 레이아웃 프로필 규격으로 강제 생성",
+        help="로컬 프로젝트 디렉토리·필수 파일·실행 스크립트를 레이아웃 프로필 규격으로 강제 생성 또는 초기화",
         description=(
-            "[Step 2] 지정한 레이아웃 프로필(handcrafted | research | toolchain)에 맞춰\n"
-            "로컬 프로젝트의 표준 디렉토리, 필수 문서, 실행 스크립트(scripts/*.sh), .gitignore를 생성하거나 검증(--check)합니다."
+            "[Step 2] 지정한 레이아웃 프로필(handcrafted | toolchain)에 맞춰\n"
+            "로컬 프로젝트의 표준 디렉토리, 필수 문서, 실행 스크립트(scripts/*.sh), .gitignore를 생성·검증(--check)하거나\n"
+            "비표준 항목·파생 산출물을 비우고 contents/ 원본만 남기는 뼈대 초기화(--reset [--apply])를 수행합니다."
         ),
         epilog=(
             "사용 예시:\n"
-            "  doctree scaffold handcrafted ../databases            # 표준 디렉토리 및 필수 파일 생성·보정\n"
-            "  doctree scaffold handcrafted ../databases --check    # 파일 생성 없이 레이아웃 충족 여부만 검증\n"
+            "  doctree scaffold handcrafted ../databases                     # 표준 디렉토리 및 필수 파일 생성·보정\n"
+            "  doctree scaffold handcrafted ../databases --check             # 파일 생성 없이 레이아웃 충족 여부만 검증\n"
+            "  doctree scaffold handcrafted ../databases --reset             # 뼈대 초기화 삭제 대상 미리보기(Dry-run)\n"
+            "  doctree scaffold handcrafted ../databases --reset --apply     # 순수 뼈대 + contents/ 원본만 남기고 실제 초기화\n"
             "  doctree scaffold toolchain ../my-tool --overwrite"
         ),
         formatter_class=DoctreeHelpFormatter,
     )
-    p_scaffold.add_argument("profile", help="적용할 레이아웃 프로필 이름 (handcrafted | research | toolchain)")
-    p_scaffold.add_argument("path", type=Path, help="생성·보정할 로컬 프로젝트 디렉토리 경로")
+    p_scaffold.add_argument("profile", help="적용할 레이아웃 프로필 이름 (handcrafted | toolchain)")
+    p_scaffold.add_argument("path", type=Path, help="생성·보정·초기화할 로컬 프로젝트 디렉토리 경로")
     p_scaffold.add_argument("--file", type=Path, default=None, help="레이아웃 프로필 YAML 경로 (기본: config/project_layout_profiles.yaml)")
     p_scaffold.add_argument("--overwrite", action="store_true", help="기존 필수 파일도 템플릿으로 덮어쓰기")
     p_scaffold.add_argument("--check", action="store_true", help="파일을 생성하지 않고 레이아웃 규격 충족 여부만 검증")
+    p_scaffold.add_argument("--reset", action="store_true", help="순수 뼈대 및 contents/ 원본만 남기는 초기화 계획 수립(기본: Dry-run)")
+    p_scaffold.add_argument("--apply", action="store_true", help="--reset 모드에서 실제 파일 삭제 및 순수 뼈대 재생성 반영")
+    p_scaffold.add_argument("--lang", default=None, help="--reset 시 .doctree-track.yaml에 기록할 대상 언어 (생략 시 기존 값 또는 python)")
+    p_scaffold.add_argument("--workspace-dir", type=Path, default=None, help="보호 루트 판별용 워크스페이스 경로")
     p_scaffold.set_defaults(func=cmd_scaffold)
 
     p_parse = subparsers.add_parser(
@@ -1309,19 +1520,21 @@ def _register_ocr_and_organize_subparsers(
 ) -> dict[tuple[str, ...], argparse.ArgumentParser]:
     p_organize = subparsers.add_parser(
         "organize",
-        help="contents/*.pdf를 contents/<도서명>/<도서명>.pdf 구조로 원자적 폴더 정리",
+        help="contents/ 내 PDF를 contents/<도서명>/<도서명>.pdf 1단계 평탄 구조로 원자적 정리",
         description=(
-            "[Step 1] 프로젝트 contents/ 바로 아래 놓인 PDF를 contents/<도서명>/<도서명>.pdf로 정리합니다.\n"
-            "기본값은 미리보기(dry-run)이며 --apply 지정 시에만 실제로 이동하고 해시 캐시를 갱신합니다."
+            "[Step 1] 프로젝트 contents/ 바로 아래(또는 --flatten 지정 시 모든 중첩 하위 폴더·NFD 경로)의 PDF를\n"
+            "contents/<도서명>/<도서명>.pdf(NFC)로 정리합니다. 기본값은 미리보기(dry-run)이며 --apply 지정 시에만 반영합니다."
         ),
         epilog=(
             "사용 예시:\n"
             "  doctree organize handcrafted-python\n"
-            "  doctree organize handcrafted-python --apply"
+            "  doctree organize handcrafted-cpp --flatten           # 중첩 하위 폴더·NFD PDF 평탄화 미리보기\n"
+            "  doctree organize handcrafted-cpp --flatten --apply   # 실제 평탄화 반영 및 빈 구형 폴더 정리"
         ),
         formatter_class=DoctreeHelpFormatter,
     )
-    p_organize.add_argument("project", help="정리할 프로젝트명 또는 경로 (예: handcrafted-python)")
+    p_organize.add_argument("project", help="정리할 프로젝트명 또는 경로 (예: handcrafted-cpp)")
+    p_organize.add_argument("--flatten", action="store_true", help="중첩 하위 폴더의 PDF와 NFD 폴더·파일명까지 1단계 NFC 평탄 구조로 정리")
     p_organize.add_argument("--apply", action="store_true", help="미리보기 대신 실제로 파일 이동 및 캐시 갱신 실행")
     p_organize.add_argument("--workspace-dir", type=Path, default=None, help="워크스페이스 루트 디렉터리")
     p_organize.add_argument("--cache-file", type=Path, default=None, help="로컬 contents/ 해시 캐시 파일 경로")
@@ -1468,6 +1681,13 @@ def build_parser() -> argparse.ArgumentParser:  # ---- 20
     topic_parsers.update(_register_ocr_and_organize_subparsers(subparsers))
     topic_parsers.update(_register_v2_pipeline_subparsers(subparsers))
     topic_parsers.update(_register_snippet_subparser(subparsers))
+    topic_parsers.update(
+        register_oss_subparser(
+            subparsers,
+            formatter_class=DoctreeHelpFormatter,
+            now_fn=now_kst,
+        )
+    )
 
     topic_parsers[("help",)].set_defaults(func=cmd_help, topic_parsers=topic_parsers)
     return parser

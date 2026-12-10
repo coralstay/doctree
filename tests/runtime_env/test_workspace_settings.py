@@ -204,7 +204,12 @@ class TestSelfDocumentingNamingAndSymmetry(unittest.TestCase):
         )
         self.assertEqual(
             config_files,
-            ["category_tree.yaml", "content_category_map.example.yaml", "project_layout_profiles.yaml"],
+            [
+                "category_tree.yaml",
+                "content_category_map.example.yaml",
+                "local_corpus_map.yaml",
+                "project_layout_profiles.yaml",
+            ],
         )
         src_top = sorted(
             p.name for p in (ROOT / "src").iterdir()
@@ -233,6 +238,7 @@ class TestSelfDocumentingNamingAndSymmetry(unittest.TestCase):
                 "drive_sync",
                 "pdf_threat_audit",
                 "pipeline",
+                "reference_hub",
                 "runtime_env",
             ],
         )
@@ -260,13 +266,16 @@ class TestSelfDocumentingNamingAndSymmetry(unittest.TestCase):
             "doctree.runtime_env",
             "doctree.runtime_env.workspace_settings",
             "doctree.runtime_env.layout_profile_store",
+            "doctree.runtime_env.project_resetter",
             "doctree.runtime_env.project_scaffolder",
             "doctree.runtime_env.track_manifest",
             "doctree.drive_sync",
             "doctree.drive_sync.contents_organizer",
             "doctree.drive_sync.drive_pdf_fetcher",
+            "doctree.drive_sync.local_corpus_auditor",
             "doctree.drive_sync.snapshot_diff_tracker",
             "doctree.drive_sync.workspace_sync_engine",
+            "doctree.drive_sync.workspace_tree_auditor",
             "doctree.content_taxonomy",
             "doctree.content_taxonomy.category_classifier",
             "doctree.content_taxonomy.duplicate_and_naming_linter",
@@ -283,8 +292,13 @@ class TestSelfDocumentingNamingAndSymmetry(unittest.TestCase):
             "doctree.pipeline.verify_rules",
             "doctree.pipeline.vision_ocr",
             "doctree.pipeline.vlm_prompts",
+            "doctree.reference_hub",
+            "doctree.reference_hub.registry_models",
+            "doctree.reference_hub.release_manager",
+            "doctree.reference_hub.index_renderer",
             "doctree.doctree_cli",
             "doctree.doctree_cli.command_dispatcher",
+            "doctree.doctree_cli.oss_cli_handlers",
             "doctree.doctree_cli.terminal_tree_renderer",
         ):
             mod = importlib.import_module(name)
@@ -317,7 +331,7 @@ class TestSelfDocumentingNamingAndSymmetry(unittest.TestCase):
                 "runtime_env",
                 f"runtime_env 모듈({py_file.name})이 상위 계층({node.module})을 참조함",
             )
-        if layer in {"drive_sync", "content_taxonomy", "pdf_threat_audit", "pipeline"}:
+        if layer in {"drive_sync", "content_taxonomy", "pdf_threat_audit", "pipeline", "reference_hub"}:
             self.assertIn(
                 target_layer,
                 {layer, "runtime_env"},
@@ -362,6 +376,34 @@ class TestSelfDocumentingNamingAndSymmetry(unittest.TestCase):
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
                     self._assert_import_node_respects_boundaries(py_file, layer, node)
+
+    def test_readme_documents_all_modules_subcommands_and_valid_links(self):
+        """README.md는 모든 도메인·테스트 모듈, 18개 CLI 서브커맨드 및 유효한 로컬 상대 경로 링크를 정합하게 유지한다."""
+        import re
+
+        from doctree.doctree_cli.command_dispatcher import build_parser
+
+        readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("handcrafted/research/toolchain", readme_text)
+        self.assertNotIn("`handcrafted`, `research`, `toolchain`", readme_text)
+
+        for py_file in sorted((ROOT / "src" / "doctree").rglob("*.py")):
+            if py_file.name != "__init__.py":
+                self.assertIn(py_file.name, readme_text, f"README.md 누락 모듈: {py_file.name}")
+        for test_file in sorted((ROOT / "tests").rglob("test_*.py")):
+            self.assertIn(test_file.name, readme_text, f"README.md 누락 테스트 파일: {test_file.name}")
+
+        topic_map = build_parser().parse_args(["help"]).topic_parsers
+        subcmds = sorted(k[0] for k in topic_map if len(k) == 1)
+        self.assertEqual(len(subcmds), 19)
+        for subcmd in subcmds:
+            self.assertIn(f"doctree {subcmd}", readme_text, f"README.md CLI 레퍼런스 누락 명령: {subcmd}")
+
+        for match in re.finditer(r"\]\(([^)#\s]+)(?:#L\d+(?:-L\d+)?)?\)", readme_text):
+            rel = match.group(1)
+            if rel.startswith(("http://", "https://")):
+                continue
+            self.assertTrue((ROOT / rel).exists(), f"README.md 깨진 로컬 링크: {rel}")
 
 
 class TestSnapshotsIgnoredAndNoLedger(unittest.TestCase):

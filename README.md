@@ -1,13 +1,13 @@
 # 📚 doctree — 구글 드라이브 & 로컬 기술 도서 PDF 스냅샷·분류·레이아웃 규격·보안 감사 CLI
 
-> 원본 PDF를 단 한 바이트도 내려받지 않고 구글 드라이브의 도서 메타데이터(`file_id`, `SHA-256`, 폴더 경로, 용량)만 수집해 일별 스냅샷(`snapshots/YYYY-MM-DD.json`)으로 기록하고, 16개 대분야·55개 세부분야 고정 분류 체계 검증(`category_tree.yaml` / `content_category_map.yaml`), 다일차 변경 추적(Diff), 중복·파일명 린팅, 프로젝트 레이아웃 프로필 CLI 입출력(`project_layout_profiles.yaml`), 그리고 다운로드 전·후 이중 PDF 위협 감사(VirusTotal / MetaDefender / OTX & 로컬 바이트 정적 분석)를 수행하는 파이썬 CLI 도구입니다.
+> 원본 PDF를 단 한 바이트도 내려받지 않고 구글 드라이브의 도서 메타데이터(`file_id`, `SHA-256`, 폴더 경로, 용량)만 수집해 일별 스냅샷(`snapshots/YYYY-MM-DD.json`)으로 기록하고, 18개 대분야·81개 세부분야 고정 분류 체계 검증(`category_tree.yaml` / `content_category_map.yaml`), 다일차 변경 추적(Diff), 중복·파일명 린팅, 프로젝트 레이아웃 프로필 CLI 입출력(`project_layout_profiles.yaml`), 그리고 다운로드 전·후 이중 PDF 위협 감사(VirusTotal / MetaDefender / OTX & 로컬 바이트 정적 분석)를 수행하는 파이썬 CLI 도구입니다.
 
 ---
 
 ## 🧭 목차
 
 1. [프로젝트 개요 및 5대 핵심 특징](#1-프로젝트-개요-및-5대-핵심-특징)
-2. [설계 원칙과 5대 핵심 규칙 (Invariants)](#2-설계-원칙과-5대-고정-규칙-invariants)
+2. [설계 원칙과 5대 핵심 규칙 (Invariants)](#2-설계-원칙과-5대-핵심-규칙-invariants)
 3. [프로그램 실행 흐름과 데이터 파이프라인 (Architecture & Flow)](#3-프로그램-실행-흐름과-데이터-파이프라인-architecture--flow)
 4. [디렉토리·파일별 역할 및 분류 운영 규칙 (Directory & File Atlas)](#4-디렉토리파일별-역할-및-분류-운영-규칙-directory--file-atlas)
 5. [입출력 데이터 스키마 명세 및 실제 터미널 출력 예시 (Data Schemas & Output)](#5-입출력-데이터-스키마-명세-및-실제-터미널-출력-예시-data-schemas--output)
@@ -31,12 +31,12 @@
 | 핵심 특징 | 동작 방식 및 보장 수준 |
 |---|---|
 | ① 무다운로드 경량 스냅샷 & 5종 변경 추적 | Google Drive API v3(`drive.readonly`)로 메타데이터와 `sha256Checksum`만 수집하여 `snapshots/YYYY-MM-DD.json`(한국 표준시 KST 기준)에 원자적으로 기록하고, 직전 스냅샷 대비 [추가 · 삭제 · 이름 변경 · 폴더 이동 · 내용(SHA-256) 변경] 5가지를 파일 ID 기준으로 정확히 분리 감지합니다. |
-| ② 파일 ID 기반 결정론적 16대 분야 분류 | 파일명이나 드라이브 폴더가 바뀌어도 고유한 Google Drive `file_id`만을 키로 사용하여 [`config/category_tree.yaml`](config/category_tree.yaml)(16개 대분야·55개 세부분야)과 `config/content_category_map.yaml`([예시](config/content_category_map.example.yaml))에 따라 100% 결정론적으로 분류합니다. |
+| ② 파일 ID 기반 결정론적 16대 분야 분류 | 파일명이나 드라이브 폴더가 바뀌어도 고유한 Google Drive `file_id`만을 키로 사용하여 [`config/category_tree.yaml`](config/category_tree.yaml)(18개 대분야·81개 세부분야)과 `config/content_category_map.yaml`([예시](config/content_category_map.example.yaml))에 따라 100% 결정론적으로 분류합니다. |
 | ③ 무결성 우선 스냅샷 보호 가드 (Fail-Safe) | 인증 실패, API 조회 오류, 조회 결과 0건, YAML 스키마 오류, 엄격 모드(`--strict`) 미분류·보안 위협 감지 시 기존 스냅샷 파일을 단 1바이트도 건드리지 않고 그대로 보존한 채 종료 코드 `1`로 안전하게 중단합니다. |
 | ④ 중복·동명 이종 파일·파일명 린터 | 스냅샷 레코드 전체를 순수 함수로 전수 검사하여 완전 중복(`exact_duplicate`, SHA-256 동일), 동명 이종 파일(`same_title_different_content`), 확장자 누락(`missing_pdf_extension`), `Copy of ` 접두어(`copy_of_prefix`), 앞뒤 공백(`surrounding_whitespace`) 경고를 검출합니다. |
 | ⑤ 다운로드 전·후 이중 PDF 보안 감사 (`audit`) | 다운로드 전(원격)에는 드라이브 스냅샷의 `SHA-256` 해시를 VirusTotal API v3(및 로컬 캐시 `.vt_cache.json`)로 대조하고, 다운로드 후(로컬)에는 워크스페이스 `*/contents/*.pdf`의 원시 바이트를 스캔해 `%PDF-` 헤더·`%%EOF` 무결성과 6대 위험 실행 태그(`/JavaScript`, `/JS`, `/Launch`, `/EmbeddedFiles`, `/RichMedia`, `/XFA`) 및 다중 위협 인텔리전스(VT·MetaDefender·OTX) 평판을 교차 검증합니다. |
-| ⑥ 프로젝트 레이아웃 프로필 입출력 및 구조 강제 (`layout` · `scaffold`) | [`config/project_layout_profiles.yaml`](config/project_layout_profiles.yaml)의 프로필(`handcrafted`, `research`, `toolchain`)별 폴더·필수 파일 규격을 `yaml` / `json` / `lines` 포맷으로 조회·수정(`doctree layout`)하고, 로컬 프로젝트를 표준 구조로 즉시 생성·검증(`doctree scaffold`)합니다. |
-| ⑦ 3-Way 동기화 · 페이지별 PDF 파싱(DOT) · 실습(Kata) 생성 (`sync` · `pull` · `parse` · `practice`) | 로컬 `contents/` 해시 캐시(`.local_contents_cache.json`) 기반 3-Way 비교(`sync`) 및 다운로드(`pull`), 페이지별 마크다운·크롭 `.png`·Graphviz DOT `.svg` 추출 및 원본 PDF 5대 동일성 기계 검증(`parse --verify`), 그리고 장·절별 실습·테스트 프레임워크(`practice/`) 자동 생성(`practice`)까지 전 과정을 수행합니다. |
+| ⑥ 프로젝트 레이아웃 프로필 입출력 · 구조 강제 · 뼈대 초기화 (`layout` · `scaffold`) | [`config/project_layout_profiles.yaml`](config/project_layout_profiles.yaml)의 프로필(`handcrafted`, `toolchain`)별 폴더·필수 파일 규격을 `yaml` / `json` / `lines` 포맷으로 조회·수정(`doctree layout`)하고, 로컬 프로젝트를 표준 구조로 즉시 생성·검증(`doctree scaffold [--check]`)하거나 비표준 항목·파생 산출물을 비우고 `contents/` 원본만 남기는 순수 뼈대 초기화(`doctree scaffold --reset [--apply]`)를 수행합니다. |
+| ⑦ 3-Way 동기화 · 전사(OCR/VLM) · 섹션 IR · 실습(Kata) · 스니펫 파이프라인 (`sync` · `pull` · `organize` · `ocr` · `vlm` · `migrate` · `validate` · `parse` · `practice` · `snippet`) | 로컬 `contents/` 해시 캐시(`.local_contents_cache.json`) 기반 3-Way 비교(`sync`)·다운로드(`pull`)·폴더 정준화(`organize`), Apple Vision OCR(`ocr`) 및 2단 VLM 정제(`vlm`), 통합 섹션 `.txt` IR 변환·검증(`migrate`/`validate`/`parse --verify`), 장·절별 실습 프레임워크 생성(`practice`), 그리고 `@snippet` 인간 검증·블로그 내보내기(`snippet`)까지 전 과정을 수행합니다. |
 
 ---
 
@@ -46,11 +46,11 @@
 
 > [!IMPORTANT]
 > 5대 아키텍처 규칙 (Architectural Invariants)
-> 1. 분류 체계의 단일 진실 공급원 (`config/category_tree.yaml`): 16개 대분야와 55개 세부분야의 ID·이름·출력 순서는 오직 `config/category_tree.yaml`로만 정의됩니다. 콘텐츠가 0권인 빈 세부분야도 터미널 트리에서 생략하지 않고 그대로 표시합니다.
+> 1. 분류 체계의 단일 진실 공급원 (`config/category_tree.yaml`): 18개 대분야와 81개 세부분야의 ID·이름·출력 순서는 오직 `config/category_tree.yaml`로만 정의됩니다. 콘텐츠가 0권인 빈 세부분야도 터미널 트리에서 생략하지 않고 그대로 표시합니다.
 > 2. 추측 기반 자동 분류 금지 (`config/content_category_map.yaml`): 도서의 카테고리 배정은 오직 `content_category_map.yaml`의 `file_id -> category_id` 명시적 매핑으로만 이루어집니다. 폴더 경로(`folder_path`)나 책 제목(`name`/`title`)으로 카테고리를 유추하지 않으며, 미등록 파일 ID는 항상 트리 바깥의 `[미분류·검토 대기]` 영역에 격리합니다.
 > 3. macOS `NFD` ↔ 표준 `NFC` 유니코드 경계 정규화: Google Drive API 응답이나 macOS(APFS) 파일시스템에서 유입되는 한글 자모 분리(`NFD`, 예: `ㅎ+ㅏ+ㄴ`) 문자열은 수집·비교·린팅·감사 경계에서 즉시 표준 완성형(`NFC`, 예: `한`)으로 정규화하여 오탐을 원천 차단합니다.
 > 4. 원자적 파일 갱신(`Atomic Replace`) 및 순수 JSON 스냅샷 유지: 스냅샷(`YYYY-MM-DD.json`), 해시 캐시(`.vt_cache.json`), 레이아웃 프로필 설정(`project_layout_profiles.yaml`)은 항상 임시 파일(`.tmp`)에 먼저 기록한 뒤 `os.replace`로 원자적 교체를 수행합니다. 별도의 수동 마크다운 대장(`도서목록.md`, `변경이력.md`, `분류검토.md`)이나 `ledger/` 디렉터리는 생성하지 않습니다.
-> 5. 《Code Complete 2판》 기반 스스로 설명하는(Self-Documenting) 1:1 대칭 구조: `config/`에는 순수 YAML만 두고, 배포 코드는 `src/doctree/<5대 도메인>/`에, 테스트 코드는 이와 1:1로 대응하는 `tests/<5대 도메인>/test_<모듈명>.py`에 배치합니다.
+> 5. 《Code Complete 2판》 기반 스스로 설명하는(Self-Documenting) 1:1 대칭 구조: `config/`에는 순수 YAML만 두고, 배포 코드는 `src/doctree/<6대 도메인>/`에, 테스트 코드는 이와 1:1로 대응하는 `tests/<6대 도메인>/test_<모듈명>.py`에 배치합니다.
 
 ---
 
@@ -58,7 +58,7 @@
 
 ### 3.1 4대 외부 통신·런타임 경계(`ExternalBoundary`)와 내부 도메인 결합도
 
-컴퓨터 구조 및 OS 런타임 관점에서 `doctree` 프로세스는 4개의 외부 경계면(① OS 프로세스·터미널 / ② 외부 네트워크 소켓 API / ③ 로컬 파일시스템 VFS / ④ OS 시스템 시계)을 통해 외부 세계와 데이터를 주고받으며, 프로세스 메모리 내부에서는 5개 도메인 패키지가 파이프라인으로 결합됩니다.
+컴퓨터 구조 및 OS 런타임 관점에서 `doctree` 프로세스는 4개의 외부 경계면(① OS 프로세스·터미널 / ② 외부 네트워크 소켓 API / ③ 로컬 파일시스템 VFS / ④ OS 시스템 시계)을 통해 외부 세계와 데이터를 주고받으며, 프로세스 메모리 내부에서는 6개 도메인 패키지가 파이프라인으로 결합됩니다.
 
 ```mermaid
 flowchart TB
@@ -71,7 +71,7 @@ flowchart TB
         DISP["doctree_cli / command_dispatcher.py<br>(명령 라우팅 & 통합 경계 예외 방어)"]
         ENV["runtime_env / workspace_settings.py · layout_profile_store.py · boundary_errors.py<br>(고정 설정 WorkspaceSettings · 레이아웃 입출력 · DoctreeBoundaryError)"]
         FETCH["drive_sync / drive_pdf_fetcher.py<br>(PDF 메타데이터·SHA-256 수집 & NFD→NFC 정규화)"]
-        TAX["content_taxonomy / category_classifier.py<br>(16개 대분야·55개 세부분야 고정 분류 검증)"]
+        TAX["content_taxonomy / category_classifier.py<br>(18개 대분야·81개 세부분야 고정 분류 검증)"]
         LINT["content_taxonomy / duplicate_and_naming_linter.py<br>(SHA-256 완전 중복·동명 이종·파일명 규칙 점검)"]
         AUDIT["pdf_threat_audit / threat_intel_client.py & pdf_byte_inspector.py<br>(해시 평판 대조 & 로컬 PDF 헤더/EOF/위험 태그 바이트 스캔)"]
         DIFF["drive_sync / snapshot_diff_tracker.py<br>(직전 스냅샷 로드 · 5종 Diff 계산 · 원자적 저장)"]
@@ -122,11 +122,11 @@ flowchart TB
    - Step 3 (중복·파일명 린팅 및 해시 위협 감사): [`run_checks`](src/doctree/content_taxonomy/duplicate_and_naming_linter.py#L141-L148)로 중복·파일명 경고를 집계하고, [`audit_drive_records`](src/doctree/pdf_threat_audit/threat_intel_client.py#L290-L309)로 VirusTotal 해시 평판을 점검합니다(`--strict`에서 악성/의심 감지 시 저장 차단).
    - Step 4 (Diff 계산 및 원자적 저장): [`record_run`](src/doctree/drive_sync/snapshot_diff_tracker.py#L180-L195)이 직전 스냅샷을 먼저 읽어 5종 변경 사항(`추가·삭제·이름 변경·폴더 이동·내용 변경`)을 계산한 뒤, KST 기준 오늘자 `snapshots/YYYY-MM-DD.json`에 `.json.tmp` → `os.replace`로 원자적 저장을 수행합니다.
 3. `doctree classify [--strict] [--snapshot PATH]` (완전 오프라인 분류 트리 검토):
-   - 네트워크나 구글 드라이브 인증을 전혀 호출하지 않고, 지정한 스냅샷(생략 시 `snapshots/` 내 최신 날짜 스냅샷)과 `config/*.yaml`만 읽어 터미널에 16개 대분야·55개 세부분야 트리와 `[미분류·검토 대기]` 목록을 출력합니다.
-4. `doctree audit [--strict] [PATHS...]` (원격 스냅샷 해시 + 로컬 PDF 바이트 이중 보안 감사):
-   - 원격 스냅샷 레코드의 `SHA-256` 해시 평판과 로컬 워크스페이스(`*/contents/*.pdf`) 파일들의 실제 `SHA-256`, `%PDF-` 헤더, `%%EOF` 종료 마커, 6종 위험 실행 태그(`/JavaScript`, `/JS`, `/Launch`, `/EmbeddedFiles`, `/RichMedia`, `/XFA`)를 전수 점검합니다.
-5. `doctree layout <get|set|add|remove>` (외부 컴포넌트 연동용 프로젝트 레이아웃 프로필 입출력):
-   - [`layout_profile_store.py`](src/doctree/runtime_env/layout_profile_store.py)를 통해 [`config/project_layout_profiles.yaml`](config/project_layout_profiles.yaml)의 프로필(`handcrafted`, `research`, `toolchain`) 및 필드 값을 `yaml`/`json`/`lines` 포맷으로 조회(`get`)하거나, 스키마 검증과 원자적 교체(`os.replace`)를 거쳐 안전하게 수정(`set`/`add`/`remove`)합니다.
+   - 네트워크나 구글 드라이브 인증을 전혀 호출하지 않고, 지정한 스냅샷(생략 시 `snapshots/` 내 최신 날짜 스냅샷)과 `config/*.yaml`만 읽어 터미널에 18개 대분야·81개 세부분야 트리와 `[미분류·검토 대기]` 목록을 출력합니다.
+4. `doctree audit [--strict] [--track] [PATHS...]` (원격 스냅샷 해시 + 로컬 PDF 바이트 + 트랙 IR 통합 감사):
+   - 원격 스냅샷 레코드의 `SHA-256` 해시 평판과 로컬 워크스페이스(`*/contents/*.pdf`) 파일들의 실제 `SHA-256`, `%PDF-` 헤더, `%%EOF` 종료 마커, 6종 위험 실행 태그(`/JavaScript`, `/JS`, `/Launch`, `/EmbeddedFiles`, `/RichMedia`, `/XFA`), 그리고 `--track` 지정 시 `.doctree-track.yaml`·스캐폴드·`content_data/` 섹션 IR 구문 무결성을 전수 점검합니다.
+5. `doctree layout <get|set|add|remove>` & `doctree scaffold <profile> <path> [--check | --overwrite | --reset [--apply]]`:
+   - [`layout_profile_store.py`](src/doctree/runtime_env/layout_profile_store.py)를 통해 [`config/project_layout_profiles.yaml`](config/project_layout_profiles.yaml)의 프로필(`handcrafted`, `toolchain`) 및 필드 값을 `yaml`/`json`/`lines` 포맷으로 조회·갱신하며, [`project_scaffolder.py`](src/doctree/runtime_env/project_scaffolder.py)와 [`project_resetter.py`](src/doctree/runtime_env/project_resetter.py)로 표준 디렉터리 생성·검증 및 `contents/` 원본 데이터만 남기는 순수 뼈대 초기화를 수행합니다.
 
 ---
 
@@ -142,9 +142,10 @@ doctree/
 ├── AGENTS.md                                            # 분류 및 스냅샷 아키텍처 규칙 정의서
 │
 ├── config/                                              # 순수 YAML 설정 데이터 (파이썬 코드 없음)
-│   ├── category_tree.yaml                               # 16개 대분야·55개 세부분야 고정 분류 트리 정의 (category_tree_file)
+│   ├── category_tree.yaml                               # 18개 대분야·81개 세부분야 고정 분류 트리 정의 (category_tree_file)
 │   ├── content_category_map.example.yaml                # Google Drive 파일 ID(file_id) ↔ 세부분야 ID(category_id) 배정표 예시 (복사해서 content_category_map.yaml로 사용, 실제 파일은 .gitignore 대상)
-│   └── project_layout_profiles.yaml                     # 로컬 워크스페이스 프로젝트 프로필(handcrafted/research/toolchain) 규격 (project_layout_profiles_file)
+│   ├── local_corpus_map.yaml                            # 로컬 비-드라이브 코퍼스(법령·국가기준·용어집) 및 버전 고정 오픈소스(.opensource) ➔ category_id 배정표
+│   └── project_layout_profiles.yaml                     # 로컬 워크스페이스 프로젝트 프로필(handcrafted/toolchain) 규격 (project_layout_profiles_file)
 │
 ├── snapshots/                                           # 일별 드라이브 스냅샷 원장 (.gitignore 대상 — 개인 메타데이터 보호)
 │   ├── YYYY-MM-DD.json                                  # 실행 시점의 전체 PDF 메타데이터 스냅샷 (같은 날 재실행 시 덮어씀)
@@ -162,27 +163,46 @@ doctree/
 │   ├── doctree_practice.svg                             # doctree practice 실습(Kata) 프레임워크 생성 화면 (Step 4)
 │   └── doctree_error_guard.svg                          # 경계 검증 실패 및 스냅샷 보존 가드 실행 화면
 │
-├── src/doctree/                                         # PyPA 표준 src-layout + 스스로 설명하는(Self-Documenting) 5대 도메인 패키지
+├── src/doctree/                                         # PyPA 표준 src-layout + 스스로 설명하는(Self-Documenting) 6대 도메인 패키지
 │   ├── __init__.py                                      # 패키지 버전(__version__ = "0.1.0")
-│   ├── runtime_env/                                     # [도메인 1] 런타임 환경 설정, 레이아웃 프로필·스캐폴딩 및 4대 외부 경계 통합 예외 관리
+│   ├── runtime_env/                                     # [도메인 1] 런타임 환경 설정, 레이아웃 프로필·스캐폴딩·뼈대 초기화 및 4대 외부 경계 예외
 │   │   ├── workspace_settings.py                        # 고정(frozen/slots) WorkspaceSettings 및 경로·환경변수 로더
 │   │   ├── layout_profile_store.py                      # project_layout_profiles.yaml 스키마 검증 및 원자적 조회·갱신 저장소
 │   │   ├── project_scaffolder.py                        # 로컬 프로젝트 폴더·필수 파일·실행 스크립트·gitignore 스캐폴더 (Step 2)
+│   │   ├── project_resetter.py                          # 비표준 항목·파생물을 비우고 순수 뼈대 + contents/ 원본만 남기는 초기화기 (Step 2)
+│   │   ├── track_manifest.py                            # 트랙별 .doctree-track.yaml 언어·실행기 매니페스트 로더
 │   │   └── boundary_errors.py                           # ExternalBoundary(4종)·BoundaryKind(6종)·DoctreeBoundaryError 통합 예외 계층
-│   ├── drive_sync/                                    # [도메인 2] 구글 드라이브 API 수집, 일별 스냅샷 변경 추적 및 3-Way 동기화
+│   ├── drive_sync/                                      # [도메인 2] 구글 드라이브 API 수집, 일별 스냅샷 변경 추적, 폴더 정준화 및 도서·로컬 코퍼스 트리 감사·동기화
+│   │   ├── contents_organizer.py                        # contents/ 내 PDF를 contents/<도서명>/<도서명>.pdf 평탄·NFC 규격으로 정준 배치(--flatten 포함)
 │   │   ├── drive_pdf_fetcher.py                         # Google Drive API v3(about.get, files.list) 연동 및 DrivePdfRecord 생성
+│   │   ├── local_corpus_auditor.py                      # 비-드라이브 로컬 코퍼스(법령·국가기준·용어집) 및 버전 고정 오픈소스(.opensource) 매핑 동기화·양방향 검증기
 │   │   ├── snapshot_diff_tracker.py                     # KST 자정 기준 스냅샷 원자적 저장 및 5종 변경(Changes) 비교기
-│   │   └── workspace_sync_engine.py                     # 로컬 contents/ 고속 해시 스캔, 3-Way 정합성 대조(sync) 및 도서 가져오기(pull) (Step 1)
-│   ├── content_taxonomy/                                # [도메인 3] 고정 카테고리 분류 체계 검증, 중복·파일명 린터 및 실습(Kata) 빌더
+│   │   ├── workspace_sync_engine.py                     # 로컬 contents/ 고속 해시 스캔, 3-Way 정합성 대조(sync) 및 청크 스트리밍 가져오기(pull) (Step 1)
+│   │   └── workspace_tree_auditor.py                    # category_tree.yaml 분류 그래프 기반 미배치 일괄 배치(pull --missing), 정합성 검증(audit --tree) 및 결함 주입 자가진단(--self-check)
+│   ├── content_taxonomy/                                # [도메인 3] 고정 카테고리 분류 체계 검증, 중복·파일명 린터, 실습 빌더 및 스니펫 레지스트리
 │   │   ├── category_classifier.py                       # 중복 키 방지 YAML 파서(_UniqueKeySafeLoader) 및 파일 ID 분류기
 │   │   ├── duplicate_and_naming_linter.py               # SHA-256 완전 중복·동명 이종 파일·확장자/접두어/공백 점검 순수 함수
-│   │   └── practice_kata_builder.py                     # content_data/*page.md 장·절 그룹핑 및 practice/ 실습 코드·테스트 생성기 (Step 4)
+│   │   ├── practice_kata_builder.py                     # content_data/ 장·절 그룹핑 및 practice/ 실습 코드·테스트 생성기 (Step 4)
+│   │   └── snippet_registry.py                          # [[snippet]] / @snippet 추출, SHA-256 인간 검증 및 블로그 포스트 내보내기
 │   ├── pdf_threat_audit/                                # [도메인 4] 로컬 PDF 정적 바이트 분석, 외부 위협 인텔리전스 연동 및 페이지별 파서
 │   │   ├── pdf_byte_inspector.py                        # PDF 헤더(%PDF-)·종료(%%EOF)·6종 위험 실행 태그 슬라이딩 윈도우 스캐너
 │   │   ├── pdf_page_ingestor.py                         # 페이지별 마크다운·크롭 PNG·DOT SVG 추출 및 원본 PDF 5대 동일성 검증기 (Step 3)
 │   │   └── threat_intel_client.py                       # ThreatIntelProvider Protocol (VirusTotal v3 · MetaDefender v4 · OTX v1)
-│   └── doctree_cli/                                     # [도메인 5] CLI 명령 디스패처 및 Rich 터미널 렌더러
-│       ├── command_dispatcher.py                        # argparse 서브커맨드(auth/status/update/classify/audit/layout/sync/pull/scaffold/parse/practice)
+│   ├── pipeline/                                        # [도메인 5] Apple Vision OCR · 2단 VLM 정제 · 통합 섹션 IR 구조화 및 9-Rule 검증 파이프라인
+│   │   ├── ocr_pdf.swift                                # macOS PDFKit + Apple Vision 네이티브 한국어·영문 고속 OCR 스위프트 스크립트
+│   │   ├── vision_ocr.py                                # 페이지별 Apple Vision OCR 구동·진행 상태 집계·키워드 검색·전체 마크다운 병합기
+│   │   ├── vlm_prompts.py                               # Stage 1-B 시각 교정 및 Stage 2 구조화 마크다운 전사용 프롬프트 빌더
+│   │   ├── two_stage_vlm.py                             # 2단 VLM 대조 정제(.ocr.txt -> .vlm.txt -> .md) 및 1회 국소 자기교정 파이프라인
+│   │   ├── verify_rules.py                              # 전사 품질 게이트(코드 구문, 수식 LaTeX, 표 구조, 앵커 읽기 순서, 반복 루프) 검증기
+│   │   ├── section_ir.py                                # 통합 섹션형 .txt IR 파서·검증기 및 레거시 .py 데이터 모듈 마이그레이터
+│   │   └── book_structurer.py                           # 정제된 페이지 마크다운을 장·절 단위 섹션 IR로 병합·구조화하는 빌더
+│   ├── reference_hub/                                   # [도메인 6] 234권 연계 공식문서·국제/국가 표준·업스트림 최신 릴리즈 허브
+│   │   ├── registry_models.py                           # freeride/references/registry.yaml SSOT 모델·234권 파서·결합기
+│   │   ├── release_manager.py                           # GitHub Releases/Tags·kernel.org 최신 안정 릴리즈 조회·안전 tar 전개·원자적 current 교체
+│   │   └── index_renderer.py                            # 공개 OFFICIAL_DOCS_AND_SOURCES.md·index.json 생성기 및 키워드 통합 검색기
+│   └── doctree_cli/                                     # [도메인 7] CLI 명령 디스패처(19개 서브커맨드) 및 Rich 터미널 렌더러
+│       ├── command_dispatcher.py                        # argparse 서브커맨드(help/auth/status/classify/update/audit/layout/sync/pull/organize/ocr/vlm/validate/migrate/scaffold/parse/practice/snippet/oss)
+│       ├── oss_cli_handlers.py                          # doctree oss (find/render/check/sync) 서브커맨드 파서 및 사람/JSON 핸들러
 │       └── terminal_tree_renderer.py                    # 고정 분류 트리 포매터 및 드라이브 스토리지 대시보드 렌더러
 │
 └── tests/                                               # src/doctree/ 와 1:1 대칭되는 테스트 모듈 + 선언형 명세(.feature/.yaml)
@@ -190,25 +210,43 @@ doctree/
     │   ├── test_workspace_settings.py                   # 환경 설정, 1:1 대칭 구조, 의존성·문서 무결성 검증
     │   ├── test_layout_profile_store.py                 # project_layout_profiles.yaml 스키마 및 doctree layout CLI 입출력 검증
     │   ├── test_project_scaffolder.py                   # 프로필별 디렉토리·필수 파일·스크립트 스캐폴딩 및 검증 테스트 (Step 2)
+    │   ├── test_project_resetter.py                     # 순수 뼈대 초기화(--reset [--apply])·원본 데이터 보존·보호 경로 가드 검증
+    │   ├── test_track_manifest.py                       # .doctree-track.yaml 스키마·언어·실행기 로더 검증
     │   └── test_boundary_errors.py                      # 4대 외부 경계 예외 계층, KST 자정, NFD↔NFC, 저장소 실제 데이터 계약 검증
     ├── drive_sync/
     │   ├── drive_api_cassettes.yaml                     # [선언형 명세] Google Drive API v3 about.get & files.list 페이지네이션 카세트
+    │   ├── test_contents_organizer.py                   # contents/<도서명>/<도서명>.pdf 평탄·NFC 디렉토리 정준화(--flatten 포함) 검증
     │   ├── test_drive_pdf_fetcher.py                    # OAuth/서비스 계정 인증, 폴더 트리 해석, 슬래시 파일명, 카세트 통합 검증
+    │   ├── test_local_corpus_auditor.py                 # 로컬 코퍼스·버전 고정 오픈소스(.opensource) 매핑 로드·동기화·양방향 검증 테스트
     │   ├── test_snapshot_diff_tracker.py                # 스냅샷 원자적 저장, 동일 일자 덮어쓰기, 5종 Diff 및 변경 여부 검증
-    │   └── test_workspace_sync_engine.py                # 고속 로컬 해시 캐시, 3-Way 비교(sync) 및 도서 다운로드(pull) 검증 (Step 1)
+    │   ├── test_workspace_sync_engine.py                # 고속 로컬 해시 캐시, 3-Way 비교(sync) 및 청크 스트리밍 다운로드(pull) 검증 (Step 1)
+    │   └── test_workspace_tree_auditor.py               # category_tree.yaml 분류 그래프 매핑·pull --missing·정합성 감사·자가진단 검증
     ├── content_taxonomy/
     │   ├── test_category_classifier.py                  # 스키마 경계값, 중복 키/ID 차단, 엄격/비엄격 분류 검증
     │   ├── test_duplicate_and_naming_linter.py          # 5종 WarningKind 정렬, 정규화, 입력 변경 여부 검증
-    │   └── test_practice_kata_builder.py                # 장·절별 practice/ 실습 패키지(README.md, main.*, test.*) 생성 검증 (Step 4)
+    │   ├── test_practice_kata_builder.py                # 장·절별 practice/ 실습 패키지(README.md, PITFALLS.md, main.*, test.*) 생성 검증 (Step 4)
+    │   └── test_snippet_registry.py                     # 스니펫 마커 추출, SHA-256 검증 상태 전이 및 블로그 내보내기 검증
     ├── pdf_threat_audit/
     │   ├── http_cassettes.yaml                          # [선언형 명세] VirusTotal v3 · MetaDefender v4 · OTX v1 HTTP 응답 카세트
     │   ├── test_pdf_byte_inspector.py                   # 청크 경계(1MB) 분할 위험 태그 탐지, 헤더/EOF 손상, 심볼릭 링크 중복 제거
     │   ├── test_pdf_page_ingestor.py                    # 페이지별 PDF 파싱, DOT SVG 렌더링 및 5대 동일성 기계 검증 테스트 (Step 3)
     │   └── test_threat_intel_client.py                  # 로컬 루프백(127.0.0.1) 실제 TCP HTTP 서버 연동 및 캐시 원자성 검증
+    ├── pipeline/
+    │   ├── test_vision_ocr.py                           # Apple Vision OCR 래퍼·현황 집계·검색·내보내기 검증
+    │   ├── test_vlm_prompts.py                          # 2단 VLM 프롬프트 템플릿 및 다언어 렌더링 검증
+    │   ├── test_two_stage_vlm.py                        # 2단 VLM 정제·Lexical Diff·국소 자기교정 루프 검증
+    │   ├── test_verify_rules.py                         # 전사 품질 규칙(수식·표·코드·앵커 순서·반복 루프) 검증
+    │   ├── test_section_ir.py                           # 통합 섹션 .txt IR 파싱·검증·마이그레이션 검증
+    │   └── test_book_structurer.py                      # 페이지 마크다운 장·절 병합 및 포함율 검증
+    ├── reference_hub/
+    │   ├── test_registry_models.py                      # registry.yaml 로드·234권 전수 매핑·심볼릭 링크 진단 검증
+    │   ├── test_release_manager.py                      # 최신 릴리즈 조회·프리릴리즈 필터·tar 경로 이탈 차단·원자적 동기화 검증
+    │   └── test_index_renderer.py                       # 공개 마크다운·JSON 인덱스 생성·상태 분류·키워드 검색 검증
     └── doctree_cli/
         ├── doctree_workflows.feature                    # [선언형 명세] pytest-bdd 한글 Gherkin 실행 가능한 워크플로 시나리오 5종
         ├── cli_golden_transcripts.yaml                  # [선언형 명세] 실제 .venv/bin/doctree 바이너리 E2E 골든 트랜스크립트 14종
         ├── test_command_dispatcher.py                   # 전 CLI 서브커맨드 단위·통합·BDD·서브프로세스 E2E 검증
+        ├── test_oss_cli_handlers.py                     # doctree oss (find/render/check/sync) CLI 통합 검증
         └── test_terminal_tree_renderer.py               # 터미널 분류 트리 및 계정 대시보드 렌더링 검증
 ```
 
@@ -220,7 +258,7 @@ doctree/
 - `snapshots/`는 개인 드라이브 메타데이터가 담기므로 git에 커밋하지 않습니다(`.gitignore` 대상).
 
 #### 🗂️ 고정 분류 트리 및 새 콘텐츠(새 책) 추가 방법 (`config/`)
-- 현재 콘텐츠 목록의 16개 분야와 55개 세부분야는 [`config/category_tree.yaml`](config/category_tree.yaml)에 고정되어 있습니다. 이름과 출력 순서는 이 파일의 목록 순서를 따르며, 콘텐츠가 없는 빈 분야와 세부분야도 그대로 유지합니다.
+- 현재 콘텐츠 목록의 18개 분야와 81개 세부분야는 [`config/category_tree.yaml`](config/category_tree.yaml)에 고정되어 있습니다. 이름과 출력 순서는 이 파일의 목록 순서를 따르며, 콘텐츠가 없는 빈 분야와 세부분야도 그대로 유지합니다.
 - `config/content_category_map.yaml`(개인 Drive 파일 ID가 담기므로 `.gitignore` 대상, [`config/content_category_map.example.yaml`](config/content_category_map.example.yaml)을 복사해 시작)은 Google Drive 파일 ID(`file_id`)를 세부분야 ID(`category_id`)에 연결합니다. 파일 이름이나 폴더를 바꿔도 파일 ID가 같으면 분류가 유지되며, `title`은 관리용 설명일 뿐 자동 매칭에 사용하지 않습니다.
 - 새 콘텐츠(새 책) 추가 워크플로:
   1. 구글 드라이브에 새 PDF를 올린 뒤 `doctree update` 또는 `doctree classify`를 실행하면 `[미분류·검토 대기]` 섹션에 파일 ID(`id=...`)와 함께 표시됩니다.
@@ -233,8 +271,9 @@ doctree/
 - 중복·검증 오류: 중복 파일 ID 배정, 중복 노드 ID·YAML 키, 존재하지 않는 세부분야 또는 대분야(`cs` 등) 직접 배정은 항상 검증 오류(`ClassificationError`)로 처리됩니다.
 
 #### 🏗️ 프로젝트 레이아웃 프로필 규격 및 외부 컴포넌트 CLI 연동 ([`config/project_layout_profiles.yaml`](config/project_layout_profiles.yaml))
-- 워크스페이스 하위 컴포넌트들의 유형별(`handcrafted`, `research`, `toolchain`) 표준 디렉터리(`directories`), 필수 파일(`required_files`), `.gitignore` 항목(`gitignore_entries`) 규격을 정의합니다.
+- 워크스페이스 하위 컴포넌트들의 유형별(`handcrafted`, `toolchain`) 표준 디렉터리(`directories`), 필수 파일(`required_files`), `.gitignore` 항목(`gitignore_entries`) 규격을 정의합니다(`research` 트랙을 포함한 모든 학습 트랙은 `handcrafted` 프로필로 통합).
 - 다른 컴포넌트나 셸 스크립트에서 `doctree layout get [profile] [field] --format yaml|json|lines`로 규격 값을 읽어오거나, `doctree layout set|add|remove`로 스키마 검증 및 원자적 교체(`os.replace`)를 수행할 수 있습니다.
+- 또한 `doctree scaffold handcrafted <경로> --reset [--apply] [--lang <언어>]`로 기존 프로젝트의 파생 산출물·비표준 폴더를 비우고 `contents/` 원본 데이터와 순수 뼈대만 남도록 안전하게 초기화할 수 있습니다.
 
 ---
 
@@ -293,9 +332,18 @@ profiles:
       - "README.md"
       - "PROJECT_STRUCTURE.md"
       - "PRACTICE_GUIDE.md"
+      - "scripts/run.sh"
+      - "scripts/test.sh"
+      - "scripts/reset.sh"
+      - "scripts/locate.sh"
+      - "scripts/snippets.sh"
+      - "scripts/help.sh"
     gitignore_entries:
       - "/contents/"
-      - "/practice/"
+      - "/content_data/"
+      - "practice/**/README.md"
+      - "practice/**/assets/"
+      - "practice/**/.skeleton/"
 ```
 
 #### ④ 일별 드라이브 스냅샷 JSON 스키마 (`snapshots/YYYY-MM-DD.json` · [`DrivePdfRecord`](src/doctree/drive_sync/drive_pdf_fetcher.py#L34-L43))
@@ -391,11 +439,12 @@ profiles:
 
 ```text
 $ doctree layout get handcrafted directories --format lines
-contents
 content_data
+contents
 practice
 scripts
 tips
+.opensource
 ```
 
 #### ⑤ 경계 오류 발생 시 일관된 에러 출력 및 스냅샷 보존 가드 (`doctree update --strict`)
@@ -428,7 +477,7 @@ tips
 
 | 《Code Complete 2판》 장·절 | 핵심 원칙 | `doctree` 적용 내역 |
 |---|---|---|
-| 제5장 구현 설계 (5.2 설계의 계층 / 5.3 응집도와 결합도) & 제6장 클래스 다듬기 (6.6 클래스를 넘어서: 패키지) | 시스템을 높은 응집도와 낮은 결합도를 가진 서브시스템·패키지 단위로 분할하여 인지 복잡도를 낮춘다. | `src/doctree/` 하위를 역할별 5개 패키지(`runtime_env`, `drive_sync`, `content_taxonomy`, `pdf_threat_audit`, `doctree_cli`)로 분할하고 `tests/`와 1:1 대칭 구성 |
+| 제5장 구현 설계 (5.2 설계의 계층 / 5.3 응집도와 결합도) & 제6장 클래스 다듬기 (6.6 클래스를 넘어서: 패키지) | 시스템을 높은 응집도와 낮은 결합도를 가진 서브시스템·패키지 단위로 분할하여 인지 복잡도를 낮춘다. | `src/doctree/` 하위를 역할별 6개 패키지(`runtime_env`, `drive_sync`, `content_taxonomy`, `pdf_threat_audit`, `pipeline`, `doctree_cli`)로 분할하고 `tests/`와 1:1 대칭 구성 |
 | 제7장 고급 루틴 (7.3 좋은 루틴 이름) & 제11장 변수 이름의 힘 (11.1 좋은 이름을 위한 고려 사항 / 11.5 피해야 할 이름) | 모호한 범용 단어(`process`, `handle`, `data`, `config`, `layout`)나 서로 비슷해 헷갈리는 이름을 피하고, 무엇(What)을 다루는지 완전하고 정확하게 서술하는 문제 지향적 이름(Problem-Oriented Name)을 짓는다. | • 설정 파일 3종을 역할이 즉시 드러나도록 [`category_tree.yaml`](config/category_tree.yaml)(`category_tree_file`), [`content_category_map.yaml`](config/content_category_map.example.yaml)(`content_category_map_file`), [`project_layout_profiles.yaml`](config/project_layout_profiles.yaml)(`project_layout_profiles_file`)로 명명<br>• 파이썬 모듈도 [`workspace_settings.py`](src/doctree/runtime_env/workspace_settings.py), [`layout_profile_store.py`](src/doctree/runtime_env/layout_profile_store.py), [`drive_pdf_fetcher.py`](src/doctree/drive_sync/drive_pdf_fetcher.py), [`threat_intel_client.py`](src/doctree/pdf_threat_audit/threat_intel_client.py)로 명명 |
 | 제32장 스스로를 설명하는 코드 (32.2 문서화를 위한 프로그래밍 스타일) | 부가 설명 없이 패키지·파일·심볼 이름과 구조 자체가 문서 역할(Self-Documenting Code)을 수행해야 한다. | 디렉토리 트리와 모듈명만 읽어도 환경 설정·드라이브 스냅샷·분류 검증·PDF 보안 감사·CLI 렌더링 흐름이 드러나도록 구성 |
 
@@ -499,7 +548,7 @@ doctree auth
 | `GOOGLE_SERVICE_ACCOUNT_FILE` | `credentials.json` | 인증 키 파일 경로 (`token.json`은 같은 폴더에 생성) |
 | `GOOGLE_DRIVE_FOLDER_ID` | (없음 = 드라이브 전체) | 지정 시 해당 폴더 하위 트리만 상대 경로로 스캔 |
 | `DOCTREE_SNAPSHOTS_DIR` | `snapshots/` | 일별 스냅샷 출력 디렉터리 |
-| `DOCTREE_CATEGORY_TREE_FILE` | `config/category_tree.yaml` | 16개 대분야·55개 세부분야 고정 분류 트리 정의 파일 (`category_tree_file`) |
+| `DOCTREE_CATEGORY_TREE_FILE` | `config/category_tree.yaml` | 18개 대분야·81개 세부분야 고정 분류 트리 정의 파일 (`category_tree_file`) |
 | `DOCTREE_CONTENT_CATEGORY_MAP_FILE` | `config/content_category_map.yaml` | Drive 파일 ID별 세부분야 배정 매핑 파일 (`content_category_map_file`) |
 | `DOCTREE_PROJECT_LAYOUT_PROFILES_FILE` | `config/project_layout_profiles.yaml` | 프로젝트 유형별 디렉터리·필수 파일 레이아웃 규격 파일 (`project_layout_profiles_file`) |
 | `VIRUSTOTAL_API_KEY` | (선택) | 설정 시 드라이브 및 로컬 PDF의 SHA-256 해시를 VirusTotal API v3로 조회 (`snapshots/.vt_cache.json` 캐싱) |
@@ -520,34 +569,44 @@ doctree update --snapshots-dir DIR                         # 지정한 디렉터
 doctree classify                                           # 최신 로컬 스냅샷으로 오프라인 분류 트리·미분류 검토 출력 (Drive 미호출)
 doctree classify --snapshot snapshots/2026-10-27.json --strict
 doctree audit                                              # 드라이브 스냅샷(SHA-256) + 로컬 전체 contents/*.pdf 보안·무결성 점검
-doctree audit --strict                                     # VirusTotal 위협 또는 로컬 PDF 위험 태그(/JavaScript, /Launch 등)·손상 발견 시 실패
+doctree audit --strict [--track] [--tree [--fast]] [PATHS...] # 해시·위험 태그·손상·트랙 매니페스트/IR 및 category_tree.yaml 분류 그래프 위반 발견 시 실패
+doctree audit --self-check                                 # 격리 샌드박스에 고의 결함을 주입해 분류 그래프 검증기 자가진단 실행
 doctree layout get [PROFILE] [FIELD] [--format yaml|json|lines] # 프로젝트 레이아웃 프로필 전체 또는 특정 프로필·필드 조회
 doctree layout set <PROFILE> <FIELD> <VALUES...>           # 레이아웃 프로필의 스칼라/목록 필드를 새 값으로 원자적 갱신
 doctree layout add <PROFILE> <FIELD> <ITEMS...>            # 레이아웃 프로필 목록 필드(directories, required_files 등)에 항목 추가
 doctree layout remove <PROFILE> <FIELD> <ITEMS...>         # 레이아웃 프로필 목록 필드에서 항목 제거
 doctree sync [--snapshot PATH] [--workspace-dir DIR]       # [Step 1] 드라이브 스냅샷(SHA-256) ⟷ 로컬 contents/(SHA-256) 3-Way 동기화 비교
-doctree pull <QUERY> <PROJECT> [--output-name NAME]        # [Step 1] 드라이브 PDF를 특정 로컬 프로젝트의 contents/로 내려받기 및 해시 검증
+doctree pull <QUERY> <PROJECT> [--output-name NAME]        # [Step 1] 드라이브 단일 PDF를 특정 로컬 프로젝트의 contents/로 내려받기 및 해시 검증
+doctree pull --missing [--track TRACK] [--apply]           # [Step 1] 미배치 드라이브 도서 전체를 81개 세부분야-15개 트랙 매핑으로 일괄 배정·다운로드
+doctree organize <PROJECT> [--flatten] [--apply]           # [Step 1] contents/ 내 PDF를 contents/<도서명>/<도서명>.pdf 1단계 NFC 평탄 구조로 정준 배치
 doctree scaffold <PROFILE> <PATH> [--overwrite] [--check]  # [Step 2] 로컬 프로젝트 폴더·필수 파일·스크립트·gitignore 표준 구조 강제 생성 및 검증
-doctree parse <TARGET> [--verify] [--strict]               # [Step 3] 페이지별 PDF 파싱(.md + 크롭 .png + DOT .svg) 및 5대 동일성 기계 검증
+doctree scaffold <PROFILE> <PATH> --reset [--apply] [--lang LANG] # [Step 2] 비표준 항목·파생물을 비우고 순수 뼈대 + contents/ 원본만 남도록 초기화
+doctree ocr <PROJECT> [BOOK] [--status|--search KW|--export-md]   # [Step 3] Apple Vision 고속 OCR 실행·현황 집계·키워드 검색·마크다운 병합
+doctree vlm <PROJECT> <BOOK> [--force] [--strict]          # [Step 3] Stage 1-B(.vlm.txt) ➔ Stage 2(.md) 2단 VLM 대조 정제 파이프라인
+doctree migrate <SOURCE_DIR> [--output-dir DIR]            # [Step 3] 레거시 .py 데이터 모듈을 통합 섹션형 .txt IR 포맷으로 마이그레이션
+doctree validate <PROJECT> [BOOK] [--lang LANG]            # [Step 3] content_data/ 섹션 IR 스키마 및 대상 언어 코드 구문 일괄 검증
+doctree parse <TARGET> [--book BOOK] [--verify] [--strict] # [Step 3] 페이지별 PDF 파싱·섹션 IR 구조화 및 원본 PDF 5대 동일성 기계 검증
 doctree practice <TARGET> [--lang py|cpp|java|sql]         # [Step 4] content_data/ 중간 결과물을 장·절별로 묶어 practice/ 실습 프레임워크 생성
+doctree snippet [QUERY] [--path DIR] [--list|--status|--verify SYMBOL|--export|--export-blog] # [Step 4] 스니펫 추출·검증·내보내기
+doctree oss <find|render|check|sync> [OPTIONS]               # 234권 연계 공식문서·국제/국가 표준·업스트림 최신 릴리즈 소스 조회·동기화
 ```
 
 ---
 
 ## 8. 4대 외부 경계 선언형 테스트 명세 및 100% 커버리지 검증
 
-단위 테스트 코드만으로는 파악하기 어려운 외부 통신 경계와 종단간(E2E) 시나리오를 4종의 선언형 명세 파일(`.feature`, `.yaml`)로 분리하고, 전 모듈 라인(2,253 Stmts) 및 분기(654 Branches) 커버리지 100.00%(`fail_under = 100`)를 강제합니다:
+단위 테스트 코드만으로는 파악하기 어려운 외부 통신 경계와 종단간(E2E) 시나리오를 4종의 선언형 명세 파일(`.feature`, `.yaml`)로 분리하고, 전 모듈 라인(5,273 Stmts) 및 분기(1,646 Branches) 커버리지 100.00%(`fail_under = 100`)를 강제합니다:
 
 | 4대 외부 통신·입출력 경계 (`ExternalBoundary`) | 프로세스 외부 통신 상대 및 주고받는 데이터 | 선언형 명세 및 검증 테스트 |
 |---|---|---|
-| ① OS 프로세스 · 터미널 입출력 경계<br>(`ExternalBoundary.PROCESS_TERMINAL`) | 부모 셸(zsh) · OS 터미널/파이프<br>• 입력: `sys.argv`, `os.environ`, 작업 디렉터리(`CWD`), 엔트리포인트 구동(`.venv/bin/doctree`, `python -m`)<br>• 출력: `stdout`/`stderr` 스트림(터미널 폭 줄바꿈 제어), 시그널(`Ctrl+C` → `130`), 종료 코드(`0`/`1`) | • [cli_golden_transcripts.yaml](tests/doctree_cli/cli_golden_transcripts.yaml) (전 서브커맨드 10개 시나리오 `subprocess.run` 블랙박스 E2E)<br>• [test_boundary_errors.py](tests/runtime_env/test_boundary_errors.py) (`python -W error -m` 무경고 구동, 환경변수 우선순위, `width=30` 파이프 강제 개행 방지, `KeyboardInterrupt`/`BrokenPipeError` 검증) |
+| ① OS 프로세스 · 터미널 입출력 경계<br>(`ExternalBoundary.PROCESS_TERMINAL`) | 부모 셸(zsh) · OS 터미널/파이프<br>• 입력: `sys.argv`, `os.environ`, 작업 디렉터리(`CWD`), 엔트리포인트 구동(`.venv/bin/doctree`, `python -m`)<br>• 출력: `stdout`/`stderr` 스트림(터미널 폭 줄바꿈 제어), 시그널(`Ctrl+C` → `130`), 종료 코드(`0`/`1`) | • [cli_golden_transcripts.yaml](tests/doctree_cli/cli_golden_transcripts.yaml) (전 서브커맨드 14개 시나리오 `subprocess.run` 블랙박스 E2E)<br>• [test_boundary_errors.py](tests/runtime_env/test_boundary_errors.py) (`python -W error -m` 무경고 구동, 환경변수 우선순위, `width=30` 파이프 강제 개행 방지, `KeyboardInterrupt`/`BrokenPipeError` 검증) |
 | ② 외부 네트워크 소켓(HTTPS API) 경계<br>(`ExternalBoundary.NETWORK_API`) | 원격 HTTPS 서버 & 로컬 OAuth 콜백 소켓<br>• Google OAuth 2.0 (`127.0.0.1:0` 인가 콜백 및 토큰 갱신)<br>• Google Drive API v3 (`about.get`, `files.list` 페이지네이션·UTC 시각·NFD 파일명 수신)<br>• 위협 인텔리전스 REST API 3종 (VirusTotal v3 · MetaDefender v4 · AlienVault OTX v1) | • [drive_api_cassettes.yaml](tests/drive_sync/drive_api_cassettes.yaml) (Drive `about.get`·`files.list` 다중 페이지·NFD→NFC 정규화·서브트리 필터링)<br>• [http_cassettes.yaml](tests/pdf_threat_audit/http_cassettes.yaml) (`127.0.0.1:0` 로컬 TCP 서버로 인증 헤더·상태 코드 `200/401/403/404/429`·JSON 응답 검증) |
-| ③ 로컬 파일시스템(Disk VFS) 입출력 경계<br>(`ExternalBoundary.FILESYSTEM`) | OS 파일시스템(macOS APFS 등)의 디스크 파일 4종<br>1. 인증 자격증명 (`credentials.json`, `token.json`)<br>2. 분류·레이아웃 설정 (`config/{category_tree,content_category_map,project_layout_profiles}.yaml`, `.env`)<br>3. 일별 스냅샷 및 캐시 (`snapshots/YYYY-MM-DD.json`, `.vt_cache.json` 원자적 `os.replace`)<br>4. 로컬 PDF 바이너리 (`*/contents/*.pdf` 바이트 헤더·EOF·위험 태그 스캔) | • [test_layout_profile_store.py](tests/runtime_env/test_layout_profile_store.py), [test_snapshot_diff_tracker.py](tests/drive_sync/test_snapshot_diff_tracker.py) & [test_pdf_byte_inspector.py](tests/pdf_threat_audit/test_pdf_byte_inspector.py)<br>• [test_boundary_errors.py](tests/runtime_env/test_boundary_errors.py) (APFS `NFD ↔ NFC` 경로 정규화, 손상 스냅샷 예외 방어, 실제 저장소 `config/*.yaml` ⟷ `snapshots/*.json` 234권 전수 정합성 검증) |
+| ③ 로컬 파일시스템(Disk VFS) 입출력 경계<br>(`ExternalBoundary.FILESYSTEM`) | OS 파일시스템(macOS APFS 등)의 디스크 파일 4종<br>1. 인증 자격증명 (`credentials.json`, `token.json`)<br>2. 분류·레이아웃 설정 (`config/{category_tree,content_category_map,project_layout_profiles}.yaml`, `.env`)<br>3. 일별 스냅샷 및 캐시 (`snapshots/YYYY-MM-DD.json`, `.vt_cache.json` 원자적 `os.replace`)<br>4. 로컬 PDF 바이너리 (`*/contents/*.pdf` 바이트 헤더·EOF·위험 태그 스캔) | • [test_layout_profile_store.py](tests/runtime_env/test_layout_profile_store.py), [test_project_resetter.py](tests/runtime_env/test_project_resetter.py), [test_snapshot_diff_tracker.py](tests/drive_sync/test_snapshot_diff_tracker.py) & [test_pdf_byte_inspector.py](tests/pdf_threat_audit/test_pdf_byte_inspector.py)<br>• [test_boundary_errors.py](tests/runtime_env/test_boundary_errors.py) (APFS `NFD ↔ NFC` 경로 정규화, 손상 스냅샷 예외 방어, 실제 저장소 `config/*.yaml` ⟷ `snapshots/*.json` 234권 전수 정합성 검증) |
 | ④ OS 시스템 시계(System Clock) 경계<br>(`ExternalBoundary.SYSTEM_CLOCK`) | OS 커널 시계 (`datetime.now()`)<br>• 현재 시각 타임스탬프 및 타임존 오프셋 조회 → KST(`UTC+9`) 기준 오늘자 스냅샷 파일명(`YYYY-MM-DD.json`) 및 `taken_at` 결정 | • [test_boundary_errors.py](tests/runtime_env/test_boundary_errors.py) (`UTC 14:59:59Z` ↔ `15:00:00Z` KST 자정 1초 롤오버 및 타 타임존 변환 일관성 검증) |
-| *(참고)* 프로세스 내부 도메인 로직 결합<br>*(In-Memory Component Integration)* | 외부 경계를 통해 메모리로 읽어들인 `dict`/`dataclass` 객체를 프로세스 내부에서 `Diff → Linter → Classifier → Tree Renderer` 순으로 결합 | • [doctree_workflows.feature](tests/doctree_cli/doctree_workflows.feature) (`pytest-bdd` 한글 Gherkin 시나리오 4건 실행 및 전 모듈 라인 1,397 · 분기 392 커버리지 100% 강제) |
+| *(참고)* 프로세스 내부 도메인 로직 결합<br>*(In-Memory Component Integration)* | 외부 경계를 통해 메모리로 읽어들인 `dict`/`dataclass` 객체를 프로세스 내부에서 `Diff → Linter → Classifier → Tree Renderer` 순으로 결합 | • [doctree_workflows.feature](tests/doctree_cli/doctree_workflows.feature) (`pytest-bdd` 한글 Gherkin 시나리오 5건 실행 및 전 모듈 라인·분기 커버리지 100.00% 강제) |
 
 ```bash
-# 1) 전체 테스트 피라미드(273개: Unit + Integration + BDD + E2E) 및 라인·분기(Branch) 커버리지 100% 검증
+# 1) 전체 테스트 피라미드(322개: Unit + Integration + BDD + E2E) 및 라인·분기(Branch) 커버리지 100% 검증
 .venv/bin/python -m pytest --cov=doctree --cov-branch --cov-report=term-missing
 
 # 2) 외부 경계 통합(Integration) 및 실제 CLI 바이너리 E2E 테스트만 단독 실행
