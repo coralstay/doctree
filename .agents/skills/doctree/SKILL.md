@@ -10,7 +10,9 @@ description: >-
 
 # doctree 워크플로 및 CLI 실행 가이드
 
-`~/githubs/freeride` 워크스페이스의 모든 하위 트랙(15개 `handcrafted` 트랙)은 컨트롤러 CLI인 `doctree`(`~/githubs/bin/doctree`)를 단일 진실 공급원(SSOT)으로 관리한다. 일회성 파이썬/셸 스크립트를 새로 짜기 전에 항상 아래 명령어를 우선 사용한다.
+`~/githubs/freeride` 워크스페이스의 모든 하위 트랙(15개 `handcrafted` 트랙)은 도메인 전용 컨트롤러 CLI인 `doctree`(`~/githubs/freeride/doctree/.venv/bin/doctree`, `freeride` 도메인 전용이므로 전역 `~/githubs/bin/`에는 두지 않음)를 단일 진실 공급원(SSOT)으로 관리한다. 일회성 파이썬/셸 스크립트를 새로 짜기 전에 항상 아래 명령어를 우선 사용한다.
+
+> 실행 경로: `~/githubs/freeride/doctree/.venv/bin/doctree ...` (아래 예시의 `doctree`는 이 경로를 가리킨다).
 
 ---
 
