@@ -1,13 +1,19 @@
 # ---
 # title: local_corpus_auditor
-# description: 비-드라이브 로컬 코퍼스(법령·국가기준·용어집) 및 버전 고정 오픈소스(.opensource)의 category_tree.yaml 일치 검증기
+# description: 비-드라이브 로컬 코퍼스(contents)·로컬 도서 부록(.book-sources)·외부 오픈소스(.opensource)의 category_tree.yaml 일치 검증기
 # authors: [coralstay]
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-08'
-# updated_date: '2026-12-08'
+# updated_date: '2026-12-11'
 # ---
-"""로컬 수집 코퍼스(`contents/`) 및 배포 버전 오픈소스(`.opensource/`) 매핑표 로드·동기화·양방향 정합성 검증."""
+# [왜] Drive 외 로컬 코퍼스(contents/), 불변 도서 부록(.book-sources/), 외부 오픈소스(.opensource/)가
+#   category_tree.yaml 분류 그래프와 실제 디스크 심볼릭 링크에서 어긋나는 드리프트를 방지한다.
+# [동작] 입력: local_corpus_map.yaml · category_tree.yaml · 워크스페이스 디스크 → 처리: contents/book_source/opensource
+#   3종 양방향 정합성 및 트랙 심볼릭 링크 검사 → 출력: LocalCorpusFinding 튜플
+# [확인] pytest tests/ (349/349 통과) 및 doctree audit --tree --fast --strict(위반 0건) · --self-check(9/9)로 검증한다.
+# [한계] .book-sources/ 와 .opensource/ 내부 개별 파일 내용 해시는 검사하지 않으며 버전 디렉터리 존재와 심볼릭 링크 일치만 검증한다.
+"""로컬 수집 코퍼스(`contents/`), 도서 부록(`.book-sources/`), 외부 오픈소스(`.opensource/`) 매핑표 로드·동기화·양방향 정합성 검증."""
 from __future__ import annotations
 
 import json
@@ -43,7 +49,12 @@ __all__ = [
     "save_local_corpus_map",
 ]
 
-VALID_CORPUS_KINDS: Final[frozenset[str]] = frozenset({"contents", "opensource"})
+VALID_CORPUS_KINDS: Final[frozenset[str]] = frozenset({"contents", "opensource", "book_source"})
+_VERSIONED_KINDS: Final[frozenset[str]] = frozenset({"opensource", "book_source"})
+_KIND_STORE_DIR: Final[Mapping[str, str]] = MappingProxyType({
+    "opensource": ".opensource",
+    "book_source": ".book-sources",
+})
 
 TRACK_TO_OSS_CATEGORY: Final[Mapping[str, str]] = MappingProxyType({
     "handcrafted-cpp": "opensource.cpp-linux",
@@ -160,8 +171,12 @@ def _parse_single_corpus_entry(raw_item: Any, loc: str, seen_ids: set[str]) -> L
     slug = validate_nonempty_str(mapping["slug"], f"{loc}.slug")
     cat_id = validate_nonempty_str(mapping["category_id"], f"{loc}.category_id")
     ver_raw = mapping.get("version")
-    version = validate_nonempty_str(ver_raw, f"{loc}.version") if kind == "opensource" else normalize_nfc(ver_raw or "").strip()
-    linked = _parse_linked_tracks(mapping.get("linked_tracks"), track, loc) if kind == "opensource" else ()
+    version = (
+        validate_nonempty_str(ver_raw, f"{loc}.version")
+        if kind in _VERSIONED_KINDS
+        else normalize_nfc(ver_raw or "").strip()
+    )
+    linked = _parse_linked_tracks(mapping.get("linked_tracks"), track, loc) if kind in _VERSIONED_KINDS else ()
     return LocalCorpusEntry(id=cid, kind=kind, track=track, slug=slug, category_id=cat_id, version=version, linked_tracks=linked)
 
 
@@ -183,7 +198,7 @@ def _entry_to_dict(entry: LocalCorpusEntry) -> dict[str, Any]:
         "slug": entry.slug,
         "category_id": entry.category_id,
     }
-    if entry.kind == "opensource":
+    if entry.kind in _VERSIONED_KINDS:
         row["version"] = entry.version
         row["linked_tracks"] = list(entry.linked_tracks)
     return row
@@ -270,8 +285,8 @@ def _primary_oss_track(tracks: list[str]) -> str:
     return "research"
 
 
-def _collect_opensource_entries(ws: Path) -> list[LocalCorpusEntry]:
-    index_data = _read_json_if_valid(ws / ".opensource" / "index.json")
+def _collect_versioned_entries(ws: Path, *, kind: str, store_name: str, id_prefix: str) -> list[LocalCorpusEntry]:
+    index_data = _read_json_if_valid(ws / store_name / "index.json")
     pkgs = index_data.get("packages")
     if not isinstance(pkgs, list):
         return []
@@ -288,8 +303,8 @@ def _collect_opensource_entries(ws: Path) -> list[LocalCorpusEntry]:
         cat_id = TRACK_TO_OSS_CATEGORY[primary]
         entries.append(
             LocalCorpusEntry(
-                id=f"oss:{slug}@{version}",
-                kind="opensource",
+                id=f"{id_prefix}:{slug}@{version}",
+                kind=kind,
                 track=primary,
                 slug=slug,
                 category_id=cat_id,
@@ -306,9 +321,13 @@ def discover_and_sync_local_corpus_map(
     all_tracks: frozenset[str],
     output_path: PathLike,
 ) -> tuple[LocalCorpusEntry, ...]:
-    """워크스페이스 내 비-드라이브 로컬 코퍼스와 `.opensource` 패키지를 스캔해 매핑표를 원자적으로 갱신한다."""
+    """워크스페이스 내 비-드라이브 로컬 코퍼스·`.book-sources`·`.opensource` 패키지를 스캔해 매핑표를 원자적으로 갱신한다."""
     ws = Path(workspace_dir).resolve()
-    combined = _collect_contents_entries(ws, drive_matched_dirs, all_tracks) + _collect_opensource_entries(ws)
+    combined = (
+        _collect_contents_entries(ws, drive_matched_dirs, all_tracks)
+        + _collect_versioned_entries(ws, kind="opensource", store_name=".opensource", id_prefix="oss")
+        + _collect_versioned_entries(ws, kind="book_source", store_name=".book-sources", id_prefix="book")
+    )
     ordered = tuple(sorted(combined, key=lambda e: (e.kind, e.track, e.slug, e.id)))
     save_local_corpus_map(output_path, ordered)
     return ordered
@@ -326,19 +345,20 @@ def _check_contents_on_disk(ws: Path, entry: LocalCorpusEntry) -> list[LocalCorp
     return []
 
 
-def _check_opensource_on_disk(ws: Path, entry: LocalCorpusEntry) -> list[LocalCorpusFinding]:
-    ver_dir = (ws / ".opensource" / entry.slug / entry.version).resolve()
-    target_id = f".opensource/{entry.slug}/{entry.version}"
+def _check_versioned_on_disk(ws: Path, entry: LocalCorpusEntry) -> list[LocalCorpusFinding]:
+    store_name = _KIND_STORE_DIR[entry.kind]
+    ver_dir = (ws / store_name / entry.slug / entry.version).resolve()
+    target_id = f"{store_name}/{entry.slug}/{entry.version}"
     if not ver_dir.is_dir() or not any(ver_dir.iterdir()):
         return [LocalCorpusFinding("missing_local_corpus", target_id, "배포 버전 소스 디렉터리 미존재 또는 비어 있음")]
     findings: list[LocalCorpusFinding] = []
     for ltr in entry.linked_tracks:
-        link_path = ws / ltr / ".opensource" / entry.slug
+        link_path = ws / ltr / store_name / entry.slug
         if not link_path.exists() or link_path.resolve() != ver_dir:
             findings.append(
                 LocalCorpusFinding(
                     "missing_local_corpus",
-                    f"{ltr}/.opensource/{entry.slug}",
+                    f"{ltr}/{store_name}/{entry.slug}",
                     f"심볼릭 링크 누락 또는 버전 불일치 (기대: {entry.version})",
                 )
             )
@@ -352,9 +372,26 @@ def _check_single_entry(ws: Path, entry: LocalCorpusEntry, ctx: LocalCorpusAudit
     elif ctx.subcategory_to_track[entry.category_id] != entry.track:
         expected_tr = ctx.subcategory_to_track[entry.category_id]
         findings.append(LocalCorpusFinding("wrong_track", entry.id, f"트랙 불일치 (기대: {expected_tr}, 실제: {entry.track})"))
-    disk_checker = _check_opensource_on_disk if entry.kind == "opensource" else _check_contents_on_disk
+    disk_checker = _check_versioned_on_disk if entry.kind in _VERSIONED_KINDS else _check_contents_on_disk
     findings.extend(disk_checker(ws, entry))
     return findings
+
+
+def _check_unregistered_store_dirs(
+    ws: Path,
+    store_name: str,
+    registered_slugs: set[str],
+    detail: str,
+) -> list[LocalCorpusFinding]:
+    store_root = ws / store_name
+    if not store_root.is_dir():
+        return []
+    unreg = [
+        normalize_nfc(d.name)
+        for d in sorted(store_root.iterdir())
+        if d.is_dir() and not d.name.startswith(".") and normalize_nfc(d.name) not in registered_slugs
+    ]
+    return [LocalCorpusFinding("unregistered_local_corpus", f"{store_name}/{s}", detail) for s in unreg]
 
 
 def _check_unregistered_disk_items(
@@ -364,6 +401,7 @@ def _check_unregistered_disk_items(
 ) -> list[LocalCorpusFinding]:
     reg_contents = {f"{e.track}/{e.slug}" for e in entries if e.kind == "contents"}
     reg_oss = {e.slug for e in entries if e.kind == "opensource"}
+    reg_book = {e.slug for e in entries if e.kind == "book_source"}
     findings: list[LocalCorpusFinding] = []
     for track in sorted(ctx.all_tracks):
         cdir = ws / track / "contents"
@@ -381,17 +419,8 @@ def _check_unregistered_disk_items(
             LocalCorpusFinding("unregistered_local_corpus", f"{track}/contents/{s}", "local_corpus_map.yaml 미등록 로컬 코퍼스")
             for s in unreg
         )
-    oss_root = ws / ".opensource"
-    if oss_root.is_dir():
-        unreg_oss = [
-            normalize_nfc(d.name)
-            for d in sorted(oss_root.iterdir())
-            if d.is_dir() and not d.name.startswith(".") and normalize_nfc(d.name) not in reg_oss
-        ]
-        findings.extend(
-            LocalCorpusFinding("unregistered_local_corpus", f".opensource/{s}", "local_corpus_map.yaml 미등록 오픈소스 패키지")
-            for s in unreg_oss
-        )
+    findings.extend(_check_unregistered_store_dirs(ws, ".opensource", reg_oss, "local_corpus_map.yaml 미등록 오픈소스 패키지"))
+    findings.extend(_check_unregistered_store_dirs(ws, ".book-sources", reg_book, "local_corpus_map.yaml 미등록 로컬 도서 부록 소스"))
     return findings
 
 

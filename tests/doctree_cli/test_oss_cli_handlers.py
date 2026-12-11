@@ -144,6 +144,10 @@ def test_oss_find_and_render_cli(tmp_path: Path, capsys: pytest.CaptureFixture[s
 
     assert cli_main(["oss", "find", "sql", "--registry", str(reg)]) == 0
     capsys.readouterr()
+    assert cli_main(["oss", "find", "sql", "--track", "external_ref", "--registry", str(reg), "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["sources"]) == 1
+    assert cli_main(["oss", "find", "sql", "--track", "book_local", "--registry", str(reg), "--json"]) == 0
+    assert len(json.loads(capsys.readouterr().out)["sources"]) == 0
     assert cli_main(["oss", "find", "iso-sql", "--registry", str(reg), "--json"]) == 0
     assert len(json.loads(capsys.readouterr().out)["standards"]) == 1
 
@@ -179,4 +183,6 @@ def test_oss_check_and_sync_cli(tmp_path: Path, capsys: pytest.CaptureFixture[st
     same = ReleaseCheckResult("postgres", "REL_17_5", "REL_17_5", "UP_TO_DATE", "https://u", "https://t")
     with mock.patch("doctree.doctree_cli.oss_cli_handlers.check_source_release", return_value=same):
         assert cli_main(["oss", "sync", "--outdated", "--apply", "--registry", str(reg)]) == 0
+        capsys.readouterr()
+        assert cli_main(["oss", "check", "--track", "all", "--registry", str(reg)]) == 0
         capsys.readouterr()

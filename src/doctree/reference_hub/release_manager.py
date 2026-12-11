@@ -168,8 +168,18 @@ def check_source_release(
     fetcher: Callable[[str], Any] | None = None,
 ) -> ReleaseCheckResult:
     """단일 소스의 로컬 설치 버전과 업스트림 최신 안정 릴리즈를 비교한다."""
-    fetch_fn = fetcher or fetch_json_url
     installed, _ = inspect_installed_version(store_root, source.slug)
+    if source.ingestion_track == "book_local":
+        return ReleaseCheckResult(
+            slug=source.slug,
+            installed_version=installed,
+            latest_version=None,
+            status="LOCAL_IMMUTABLE",
+            release_url=source.upstream_url,
+            tarball_url=None,
+            detail="로컬 도서 소스(book_local) — 업스트림 자동 갱신 제외",
+        )
+    fetch_fn = fetcher or fetch_json_url
     try:
         latest, rel_url, tar_url, detail = _resolve_upstream_release(source, fetch_fn)
     except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as exc:
@@ -242,6 +252,14 @@ def sync_source_release(
     downloader: Callable[[str, Path], None] | None = None,
 ) -> SyncResult:
     """업스트림 최신 릴리즈 tarball을 검증·전개하고 current 심볼릭 링크를 교체한다."""
+    if source.ingestion_track == "book_local":
+        return SyncResult(
+            slug=source.slug,
+            version=release.installed_version,
+            action="SKIPPED",
+            target_path=str(store_root / source.slug / "current"),
+            detail="로컬 도서 소스(book_local)는 외부 참조 인제스천 동기화 대상이 아닙니다",
+        )
     dl_fn = downloader or _download_url
     if not release.latest_version or not release.tarball_url:
         return SyncResult(

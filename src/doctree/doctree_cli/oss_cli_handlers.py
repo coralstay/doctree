@@ -46,9 +46,16 @@ __all__ = [
 ]
 
 
-def _select_sources(sources: tuple[SourceEntry, ...], slugs: list[str] | None) -> list[SourceEntry]:
+def _select_sources(
+    sources: tuple[SourceEntry, ...],
+    slugs: list[str] | None,
+    *,
+    default_track: str | None = None,
+) -> list[SourceEntry]:
     if not slugs:
-        return list(sources)
+        if not default_track or default_track == "all":
+            return list(sources)
+        return [src for src in sources if src.ingestion_track == default_track]
     wanted = set(slugs)
     selected = [src for src in sources if src.slug in wanted]
     missing = sorted(wanted - {src.slug for src in selected})
@@ -65,8 +72,9 @@ def _print_find_human(query: str, result: dict[str, list[dict[str, Any]]]) -> No
     )
     for src in result["sources"]:
         ver = src["installed_version"] or "미설치"
+        tag = "BOOK" if src.get("ingestion_track") == "book_local" else "EXT"
         console.print(
-            f"  [SRC] {src['slug']} ({ver} | latest={src['latest_version'] or '-'}) "
+            f"  [{tag}] {src['slug']} ({ver} | latest={src['latest_version'] or '-'}) "
             f"-> {src['upstream_url']} | local={src['local_path']}",
             markup=False,
         )
@@ -83,13 +91,23 @@ def _print_find_human(query: str, result: dict[str, list[dict[str, Any]]]) -> No
 
 
 def handle_oss_find(args: argparse.Namespace) -> int:
-    """키워드로 공식문서·표준·업스트림 소스·doctree 서지/코퍼스를 즉시 검색한다."""
+    """키워드로 공식문서·표준·외부 참조 소스·로컬 도서 부록·서지/코퍼스를 즉시 검색한다."""
     reg_path = Path(args.registry)
     registry = load_registry(reg_path)
     workspace_root = reg_path.parent.parent
     categories, items, _ = load_doctree_catalog(workspace_root, registry.pointers)
     store_root = workspace_root / registry.store_root
-    result = search_reference_hub(registry, categories, items, store_root, args.query)
+    book_store_root = workspace_root / registry.book_store_root
+    track_opt = getattr(args, "track", "all")
+    result = search_reference_hub(
+        registry,
+        categories,
+        items,
+        store_root,
+        args.query,
+        book_store_root=book_store_root,
+        track=None if track_opt == "all" else track_opt,
+    )
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     else:
@@ -109,12 +127,18 @@ def handle_oss_render(args: argparse.Namespace, *, now_fn: Callable[[], datetime
         console.print(
             f"✅ 공개 인덱스 생성 완료: 서지·코퍼스 {summary['mapped_items']}/{summary['total_items']}건 "
             f"(Drive {summary['drive_items']} + 로컬 {summary['local_corpus_items']}) · "
-            f"정준 분류 {summary['total_categories']}개 · 소스 {summary['total_sources']}종 · 표준 {summary['total_standards']}종",
+            f"정준 분류 {summary['total_categories']}개 · 외부 참조 {summary['external_sources']}종 + "
+            f"로컬 도서 부록 {summary['book_local_sources']}종 · 표준 {summary['total_standards']}종",
             markup=False,
         )
         console.print(f"   MD  : {summary['md_path']}", markup=False)
         console.print(f"   JSON: {summary['json_path']}", markup=False)
-    has_issue = bool(summary["unmapped_categories"] or summary["unmapped_items"] or summary["broken_symlinks"])
+    has_issue = bool(
+        summary["unmapped_categories"]
+        or summary["unmapped_items"]
+        or summary["broken_symlinks"]
+        or summary["track_mismatches"]
+    )
     return 1 if (args.strict and has_issue) else 0
 
 
@@ -128,12 +152,16 @@ def _print_check_results(results: list[ReleaseCheckResult]) -> None:
 
 
 def handle_oss_check(args: argparse.Namespace, *, now_fn: Callable[[], datetime]) -> int:
-    """업스트림 최신 안정 릴리즈를 조회해 로컬 설치 버전과 비교한다."""
+    """업스트림 최신 안정 릴리즈를 조회해 로컬 설치 버전과 비교한다 (기본 external_ref 전용)."""
     reg_path = Path(args.registry)
     registry = load_registry(reg_path)
-    store_root = reg_path.parent.parent / registry.store_root
-    targets = _select_sources(registry.sources, args.slug)
-    results = [check_source_release(src, store_root) for src in targets]
+    workspace_root = reg_path.parent.parent
+    track_opt = getattr(args, "track", "external_ref")
+    targets = _select_sources(registry.sources, args.slug, default_track=track_opt)
+    results = [
+        check_source_release(src, registry.store_root_for(workspace_root, src))
+        for src in targets
+    ]
     if args.write:
         checked_at = now_fn().strftime("%Y-%m-%d %H:%M:%S %Z").strip()
         update_registry_versions(reg_path, results, checked_at=checked_at)
@@ -158,15 +186,18 @@ def _sync_targets_from_checks(
 
 
 def handle_oss_sync(args: argparse.Namespace, *, now_fn: Callable[[], datetime]) -> int:
-    """최신 릴리즈 소스를 로컬 .opensource/<slug>/current로 동기화한다 (기본 dry-run)."""
+    """외부 참조(external_ref) 최신 릴리즈 소스를 .opensource/<slug>/current로 동기화한다 (기본 dry-run)."""
     reg_path = Path(args.registry)
     registry = load_registry(reg_path)
-    store_root = reg_path.parent.parent / registry.store_root
-    targets = _select_sources(registry.sources, args.slug)
-    checks = [check_source_release(src, store_root) for src in targets]
+    workspace_root = reg_path.parent.parent
+    targets = _select_sources(registry.sources, args.slug, default_track="external_ref")
+    checks = [
+        check_source_release(src, registry.store_root_for(workspace_root, src))
+        for src in targets
+    ]
     selected = _sync_targets_from_checks(targets, checks, only_outdated=args.outdated)
     outcomes = [
-        sync_source_release(src, store_root, chk, apply=args.apply)
+        sync_source_release(src, registry.store_root_for(workspace_root, src), chk, apply=args.apply)
         for src, chk in selected
     ]
     if args.apply and outcomes:
@@ -201,18 +232,20 @@ def register_oss_subparser(
     )
     oss_sub = p_oss.add_subparsers(dest="oss_action", metavar="<action>", required=True)
 
-    p_find = oss_sub.add_parser("find", help="키워드로 공식문서·표준·소스·서지/코퍼스 즉시 검색", formatter_class=formatter_class)
+    p_find = oss_sub.add_parser("find", help="키워드로 공식문서·표준·외부 참조·로컬 도서 부록·서지/코퍼스 즉시 검색", formatter_class=formatter_class)
     p_find.add_argument("query", help="검색 키워드 (예: postgres, rfc, java, KCS, law.tax)")
+    p_find.add_argument("--track", choices=("all", "external_ref", "book_local"), default="all", help="인제스천 트랙 필터")
     _add_common_opts(p_find)
     p_find.set_defaults(func=handle_oss_find)
 
     p_render = oss_sub.add_parser("render", help="공개 OFFICIAL_DOCS_AND_SOURCES.md 및 index.json 재생성", formatter_class=formatter_class)
     _add_common_opts(p_render)
-    p_render.add_argument("--strict", action="store_true", help="미매핑 정준 ID·서지 또는 깨진 심볼릭 링크 발견 시 종료 코드 1")
+    p_render.add_argument("--strict", action="store_true", help="미매핑·깨진 심볼릭 링크·2트랙 경로 오염 발견 시 종료 코드 1")
     p_render.set_defaults(func=lambda a: handle_oss_render(a, now_fn=now_fn))
 
-    p_check = oss_sub.add_parser("check", help="업스트림 최신 안정 릴리즈와 로컬 설치 버전 비교", formatter_class=formatter_class)
-    p_check.add_argument("--slug", action="append", default=None, help="점검할 특정 슬러그 (반복 지정 가능, 생략 시 전체)")
+    p_check = oss_sub.add_parser("check", help="업스트림 최신 안정 릴리즈와 로컬 설치 버전 비교 (기본 external_ref 전용)", formatter_class=formatter_class)
+    p_check.add_argument("--slug", action="append", default=None, help="점검할 특정 슬러그 (반복 지정 가능, 생략 시 트랙 전체)")
+    p_check.add_argument("--track", choices=("external_ref", "book_local", "all"), default="external_ref", help="점검 대상 인제스천 트랙")
     p_check.add_argument("--write", action="store_true", help="조회된 최신 릴리즈 정보를 registry.yaml과 공개 인덱스에 반영")
     _add_common_opts(p_check)
     p_check.set_defaults(func=lambda a: handle_oss_check(a, now_fn=now_fn))

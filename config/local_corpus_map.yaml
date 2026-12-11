@@ -3449,24 +3449,24 @@ corpora:
   linked_tracks:
   - handcrafted-cpp
   - it-certifications
-- id: oss:ostep-code@master-ba628e3dd929
-  kind: opensource
+- id: book:ostep-code@master-ba628e3dd929
+  kind: book_source
   track: handcrafted-cpp
   slug: ostep-code
   category_id: opensource.cpp-linux
   version: master-ba628e3dd929
   linked_tracks:
   - handcrafted-cpp
-- id: oss:tlpi-dist@260523
-  kind: opensource
+- id: book:tlpi-dist@260523
+  kind: book_source
   track: handcrafted-cpp
   slug: tlpi-dist
   category_id: opensource.cpp-linux
   version: '260523'
   linked_tracks:
   - handcrafted-cpp
-- id: oss:Pro-Spring-7@main-e34aba3cda43
-  kind: opensource
+- id: book:Pro-Spring-7@main-e34aba3cda43
+  kind: book_source
   track: handcrafted-java
   slug: Pro-Spring-7
   category_id: opensource.java-spring
@@ -3533,8 +3533,8 @@ corpora:
   version: 10.1.34
   linked_tracks:
   - handcrafted-java
-- id: oss:LLMs-from-scratch@v1.0.20
-  kind: opensource
+- id: book:LLMs-from-scratch@v1.0.20
+  kind: book_source
   track: handcrafted-python
   slug: LLMs-from-scratch
   category_id: opensource.python-ai
@@ -3552,24 +3552,24 @@ corpora:
   - handcrafted-python
   - coding-style-refactoring-principles
   - research
-- id: oss:deep-learning-from-scratch@master-07b11618cdb5
-  kind: opensource
+- id: book:deep-learning-from-scratch@master-07b11618cdb5
+  kind: book_source
   track: handcrafted-python
   slug: deep-learning-from-scratch
   category_id: opensource.python-ai
   version: master-07b11618cdb5
   linked_tracks:
   - handcrafted-python
-- id: oss:deep-learning-from-scratch-3@master-b5f3cf12a9e4
-  kind: opensource
+- id: book:deep-learning-from-scratch-3@master-b5f3cf12a9e4
+  kind: book_source
   track: handcrafted-python
   slug: deep-learning-from-scratch-3
   category_id: opensource.python-ai
   version: master-b5f3cf12a9e4
   linked_tracks:
   - handcrafted-python
-- id: oss:fluentpython-example-code-2e@master-cf3161ca006b
-  kind: opensource
+- id: book:fluentpython-example-code-2e@master-cf3161ca006b
+  kind: book_source
   track: handcrafted-python
   slug: fluentpython-example-code-2e
   category_id: opensource.python-ai

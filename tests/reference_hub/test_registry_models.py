@@ -22,6 +22,7 @@ import yaml
 
 from doctree.reference_hub import (
     default_registry_path,
+    find_track_path_mismatches,
     inspect_installed_version,
     load_doctree_catalog,
     load_registry,
@@ -195,13 +196,76 @@ def test_registry_models_dynamic_pointers_and_edge_cases(tmp_path: Path) -> None
     _, _, snap_empty = load_doctree_catalog(ws_min, reg_min_obj.pointers)
     assert snap_empty == "-"
 
+    bad_track = tmp_path / "bad_track.yaml"
+    bad_track.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 2,
+                "sources": [
+                    {
+                        "slug": "x",
+                        "name": "X",
+                        "category": "ai-ml",
+                        "ingestion_track": "unknown_track",
+                        "release_strategy": "manual_url",
+                        "upstream_url": "https://example.com",
+                        "local_path": ".opensource/x/current",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="알 수 없는 ingestion_track"):
+        load_registry(bad_track)
+
+    mismatch_reg = tmp_path / "mismatch.yaml"
+    mismatch_reg.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 2,
+                "store_root": ".opensource",
+                "book_store_root": ".book-sources",
+                "sources": [
+                    {
+                        "slug": "book-wrong",
+                        "name": "BookWrong",
+                        "category": "ai-ml",
+                        "ingestion_track": "book_local",
+                        "release_strategy": "git_branch",
+                        "upstream_url": "https://example.com/b",
+                        "local_path": ".opensource/book-wrong/current",
+                    },
+                    {
+                        "slug": "ext-ok",
+                        "name": "ExtOk",
+                        "category": "ai-ml",
+                        "ingestion_track": "external_ref",
+                        "release_strategy": "github_release",
+                        "upstream_url": "https://example.com/e",
+                        "local_path": ".opensource/ext-ok/current",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_obj = load_registry(mismatch_reg)
+    assert find_track_path_mismatches(m_obj) == ["book-wrong:book_local!=.opensource/book-wrong/current"]
+    assert m_obj.store_root_for(ws, m_obj.sources[0]) == ws / ".book-sources"
+    assert m_obj.store_root_for(ws, m_obj.sources[1]) == ws / ".opensource"
+    assert len(m_obj.sources_for_track("all")) == 2
+    assert [s.slug for s in m_obj.sources_for_track("book_local")] == ["book-wrong"]
+    assert [s.slug for s in m_obj.sources_for_track("external_ref")] == ["ext-ok"]
+
 
 @pytest.mark.integration
 def test_real_doctree_live_pointers_zero_unmapped() -> None:
-    """실제 doctree 라이브 포인터 기준 정준 분류(81개)와 전체 서지·코퍼스가 100% 매핑되는지 검증한다."""
+    """실제 doctree 라이브 포인터 기준 정준 분류(81개)·2트랙 경계·전체 서지·코퍼스가 100% 정합한지 검증한다."""
     reg_path = default_registry_path()
+    workspace_root = reg_path.parent.parent
     registry = load_registry(reg_path)
-    cats, items, snap_name = load_doctree_catalog(reg_path.parent.parent, registry.pointers)
+    cats, items, snap_name = load_doctree_catalog(workspace_root, registry.pointers)
     assert len(cats) >= 81
     assert len(items) > 0
     assert snap_name != "-"
@@ -209,3 +273,11 @@ def test_real_doctree_live_pointers_zero_unmapped() -> None:
     assert unmapped_cats == []
     assert unmapped_items == []
     assert len(bindings) == len(items)
+    assert len(registry.sources_for_track("book_local")) == 7
+    assert len(registry.sources_for_track("external_ref")) == 63
+    assert find_track_path_mismatches(registry) == []
+    for src in registry.sources:
+        installed, ok = inspect_installed_version(registry.store_root_for(workspace_root, src), src.slug)
+        assert ok, f"broken symlink for {src.slug}"
+        if src.ingestion_track == "book_local":
+            assert installed is not None, f"book_local {src.slug} must be installed in {registry.book_store_root}"

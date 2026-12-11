@@ -149,6 +149,49 @@ def test_check_source_release_strategies_and_prerelease_filter(tmp_path: Path) -
     man = _make_source("doc", "manual_url")
     assert check_source_release(man, store, fetcher=lambda _u: {}).status == "MANUAL"
 
+    # book_local source MUST NOT invoke network fetcher and MUST stay LOCAL_IMMUTABLE
+    book_store = tmp_path / ".book-sources"
+    (book_store / "pro-spring" / "main-abc").mkdir(parents=True)
+    (book_store / "pro-spring" / "current").symlink_to("main-abc")
+    book_src = SourceEntry(
+        slug="pro-spring",
+        name="Pro Spring",
+        category="java-spring",
+        release_strategy="github_release",
+        upstream_repo="Apress/Pro-Spring-7",
+        tag_prefix=None,
+        upstream_url="https://github.com/Apress/Pro-Spring-7",
+        official_docs=(),
+        standards=(),
+        tracks=("handcrafted-java",),
+        current_version="main-abc",
+        latest_version=None,
+        latest_checked_at=None,
+        local_path=".book-sources/pro-spring/current",
+        doc_paths=(),
+        ingestion_track="book_local",
+    )
+
+    def must_not_call(_u: str) -> Any:
+        raise AssertionError("book_local must never trigger upstream network calls")
+
+    book_chk = check_source_release(book_src, book_store, fetcher=must_not_call)
+    assert book_chk.status == "LOCAL_IMMUTABLE"
+    assert book_chk.installed_version == "main-abc"
+    assert book_chk.tarball_url is None
+
+    # sync_source_release MUST refuse even with apply=True and a synthetic tarball URL
+    fake_rel = ReleaseCheckResult("pro-spring", "main-abc", "v9.9.9", "UPDATE_AVAILABLE", book_src.upstream_url, "https://x/t.tgz")
+    book_sync = sync_source_release(
+        book_src,
+        book_store,
+        fake_rel,
+        apply=True,
+        downloader=lambda _u, _d: (_ for _ in ()).throw(AssertionError("must not download book_local")),
+    )
+    assert book_sync.action == "SKIPPED"
+    assert (book_store / "pro-spring" / "current").readlink().name == "main-abc"
+
 
 @pytest.mark.unit
 def test_sync_source_release_security_and_registry_update(tmp_path: Path) -> None:

@@ -27,6 +27,7 @@ import yaml
 from doctree.runtime_env.workspace_settings import WORKSPACE_DIR, normalize_nfc
 
 __all__ = [
+    "VALID_INGESTION_TRACKS",
     "CatalogItem",
     "CategoryNode",
     "DoctreePointers",
@@ -36,11 +37,14 @@ __all__ = [
     "SourceEntry",
     "StandardEntry",
     "default_registry_path",
+    "find_track_path_mismatches",
     "inspect_installed_version",
     "load_doctree_catalog",
     "load_registry",
     "resolve_item_bindings",
 ]
+
+VALID_INGESTION_TRACKS: tuple[str, ...] = ("external_ref", "book_local")
 
 _OVERLAY_ROW_RE = re.compile(
     r"^\|\s*\d{3}\s*\|\s*[^|]+?\s*\|\s*\*\*([^*]+?)\*\*<br>↳\s*.+?\s*\|\s*([^|]+?)\s*\|\s*[^|]+?\s*\|\s*`([0-9a-f]{12})`"
@@ -69,7 +73,7 @@ class StandardEntry:
 
 @dataclass(frozen=True, slots=True)
 class SourceEntry:
-    """업스트림 오픈소스 저장소 및 로컬 미러 명세."""
+    """업스트림 외부 참조 또는 로컬 도서 부록 소스 명세."""
 
     slug: str
     name: str
@@ -86,6 +90,7 @@ class SourceEntry:
     latest_checked_at: str | None
     local_path: str
     doc_paths: tuple[str, ...]
+    ingestion_track: str = "external_ref"
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +148,7 @@ class ReferenceRegistry:
     sources: tuple[SourceEntry, ...]
     standards: tuple[StandardEntry, ...]
     category_rules: Mapping[str, tuple[tuple[str, ...], tuple[str, ...]]]
+    book_store_root: str = ".book-sources"
 
     def source_map(self) -> dict[str, SourceEntry]:
         """slug -> SourceEntry 조회 사전을 반환한다."""
@@ -151,6 +157,17 @@ class ReferenceRegistry:
     def standard_map(self) -> dict[str, StandardEntry]:
         """id -> StandardEntry 조회 사전을 반환한다."""
         return {std.id: std for std in self.standards}
+
+    def store_root_for(self, workspace_root: Path, source: SourceEntry) -> Path:
+        """인제스천 트랙에 맞는 물리 저장소 루트(.opensource 또는 .book-sources)를 반환한다."""
+        rel = self.book_store_root if source.ingestion_track == "book_local" else self.store_root
+        return workspace_root / rel
+
+    def sources_for_track(self, track: str | None = None) -> tuple[SourceEntry, ...]:
+        """트랙(external_ref | book_local | None/all)에 속한 소스 목록을 반환한다."""
+        if not track or track == "all":
+            return self.sources
+        return tuple(src for src in self.sources if src.ingestion_track == track)
 
 
 def default_registry_path(workspace_dir: Path | None = None) -> Path:
@@ -164,6 +181,9 @@ def _parse_source(raw: Mapping[str, Any]) -> SourceEntry:
         OfficialDoc(title=normalize_nfc(item["title"]), url=str(item["url"]))
         for item in raw.get("official_docs", [])
     )
+    track = str(raw.get("ingestion_track", "external_ref"))
+    if track not in VALID_INGESTION_TRACKS:
+        raise ValueError(f"알 수 없는 ingestion_track: {track} (slug={raw.get('slug')})")
     return SourceEntry(
         slug=normalize_nfc(raw["slug"]),
         name=normalize_nfc(raw["name"]),
@@ -180,6 +200,7 @@ def _parse_source(raw: Mapping[str, Any]) -> SourceEntry:
         latest_checked_at=str(raw["latest_checked_at"]) if raw.get("latest_checked_at") else None,
         local_path=normalize_nfc(raw["local_path"]),
         doc_paths=tuple(normalize_nfc(p) for p in raw.get("doc_paths", [])),
+        ingestion_track=track,
     )
 
 
@@ -226,6 +247,7 @@ def load_registry(registry_path: Path) -> ReferenceRegistry:
     return ReferenceRegistry(
         schema_version=int(data.get("schema_version", 2)),
         store_root=normalize_nfc(data.get("store_root", ".opensource")),
+        book_store_root=normalize_nfc(data.get("book_store_root", ".book-sources")),
         pointers=_parse_pointers(data.get("doctree_pointers", {})),
         description=normalize_nfc(data.get("description", "")),
         sources=sources,
@@ -396,3 +418,13 @@ def inspect_installed_version(store_root: Path, slug: str) -> tuple[str | None, 
         return None, True
     target = link.readlink()
     return target.name, link.exists()
+
+
+def find_track_path_mismatches(registry: ReferenceRegistry) -> list[str]:
+    """각 소스의 ingestion_track 과 local_path 저장소 루트가 어긋난 항목 목록을 반환한다."""
+    mismatches: list[str] = []
+    for src in registry.sources:
+        expected_root = registry.book_store_root if src.ingestion_track == "book_local" else registry.store_root
+        if not src.local_path.startswith(f"{expected_root}/"):
+            mismatches.append(f"{src.slug}:{src.ingestion_track}!={src.local_path}")
+    return mismatches

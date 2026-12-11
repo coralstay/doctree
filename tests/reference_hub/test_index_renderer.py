@@ -93,6 +93,10 @@ def test_render_and_search_all_source_statuses(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    book_store = ws / ".book-sources"
+    (book_store / "book-ex" / "v1.0").mkdir(parents=True)
+    (book_store / "book-ex" / "current").symlink_to("v1.0")
+
     reg_path = ref_dir / "registry.yaml"
     reg_path.write_text(
         yaml.safe_dump(
@@ -176,6 +180,24 @@ def test_render_and_search_all_source_statuses(tmp_path: Path) -> None:
                         "local_path": ".opensource/broken/current",
                         "doc_paths": [],
                     },
+                    {
+                        "slug": "book-ex",
+                        "name": "Book SQL Examples",
+                        "category": "databases",
+                        "ingestion_track": "book_local",
+                        "release_strategy": "git_branch",
+                        "upstream_repo": "org/book-ex",
+                        "tag_prefix": None,
+                        "upstream_url": "https://github.com/org/book-ex",
+                        "official_docs": [],
+                        "standards": [],
+                        "tracks": ["databases"],
+                        "current_version": "v1.0",
+                        "latest_version": None,
+                        "latest_checked_at": None,
+                        "local_path": ".book-sources/book-ex/current",
+                        "doc_paths": [],
+                    },
                 ],
                 "standards": [
                     {
@@ -210,15 +232,24 @@ def test_render_and_search_all_source_statuses(tmp_path: Path) -> None:
         "pinned": "PINNED_LOCAL",
         "linkonly": "LINK_ONLY",
         "broken": "BROKEN_LINK",
+        "book-ex": "LOCAL_IMMUTABLE",
     }
+    assert idx_json["counts"]["external_sources"] == 4
+    assert idx_json["counts"]["book_local_sources"] == 1
+    assert summary["track_mismatches"] == []
     md_text = (ref_dir / "OFFICIAL_DOCS_AND_SOURCES.md").read_text(encoding="utf-8")
     assert "PG Docs" in md_text
+    assert "트랙 1 — 로컬 도서 부록 소스" in md_text
     assert "ISO SQL" in md_text
     assert "9791162245125" in md_text
 
     reg_obj = load_registry(reg_path)
     cats, items, _ = load_doctree_catalog(ws, reg_obj.pointers)
     found = search_reference_hub(reg_obj, cats, items, store, "sql")
-    assert len(found["sources"]) == 1
+    assert len(found["sources"]) == 2
     assert len(found["standards"]) == 1
     assert len(found["items"]) == 2
+    found_book = search_reference_hub(reg_obj, cats, items, store, "sql", track="book_local")
+    assert [s["slug"] for s in found_book["sources"]] == ["book-ex"]
+    found_ext = search_reference_hub(reg_obj, cats, items, store, "sql", track="external_ref")
+    assert [s["slug"] for s in found_ext["sources"]] == ["pg"]

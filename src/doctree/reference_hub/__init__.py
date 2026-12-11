@@ -22,6 +22,7 @@ from doctree.reference_hub.index_renderer import (
     write_reference_indexes,
 )
 from doctree.reference_hub.registry_models import (
+    VALID_INGESTION_TRACKS,
     CatalogItem,
     CategoryNode,
     DoctreePointers,
@@ -31,6 +32,7 @@ from doctree.reference_hub.registry_models import (
     SourceEntry,
     StandardEntry,
     default_registry_path,
+    find_track_path_mismatches,
     inspect_installed_version,
     load_doctree_catalog,
     load_registry,
@@ -46,6 +48,7 @@ from doctree.reference_hub.release_manager import (
 )
 
 __all__ = [
+    "VALID_INGESTION_TRACKS",
     "CatalogItem",
     "CategoryNode",
     "DoctreePointers",
@@ -60,6 +63,7 @@ __all__ = [
     "check_source_release",
     "default_registry_path",
     "fetch_json_url",
+    "find_track_path_mismatches",
     "inspect_installed_version",
     "load_doctree_catalog",
     "load_registry",
