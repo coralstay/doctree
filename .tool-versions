@@ -1,4 +1,4 @@
-python 3.12.13
+python 3.14.11
 uv 0.12.9
 # @oss python  ruff             0.16.5
 # @oss python  vulture          v2.16
