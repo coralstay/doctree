@@ -5,8 +5,12 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-30'
-# updated_date: '2026-11-30'
+# updated_date: '2026-12-11'
 # ---
+# [왜] 로컬 트랙을 초기화할 때 파생 산출물만 정리하고 contents/ 원본과 .opensource/.book-sources 심볼릭 링크를 안전하게 보존한다.
+# [동작] plan_scaffold_reset으로 삭제·보존 계획을 산출(dry-run)하고 apply_scaffold_reset으로 원자적 정리 후 표준 뼈대를 재생성한다.
+# [확인] tests/runtime_env/test_project_resetter.py 단위·E2E·Hypothesis 멱등성 테스트 통과.
+# [한계] .opensource 및 .book-sources 내부 심볼릭 링크가 가리키는 외부 대상의 유효성 자체는 여기서 복구하지 않는다.
 """로컬 프로젝트를 표준 레이아웃 뼈대 및 `contents/` 원본(raw) 데이터만 남도록 초기화하는 모듈 (`doctree scaffold --reset`)."""
 from __future__ import annotations
 
@@ -40,7 +44,10 @@ __all__ = [
 
 _RAW_BINARY_SUFFIXES: Final[frozenset[str]] = frozenset({".pdf", ".hwp", ".zip", ".epub"})
 _TRANSIENT_CONTENT_NAMES: Final[frozenset[str]] = frozenset({".ocr", ".ocr-cache", ".DS_Store", "__pycache__"})
-_PROTECTED_ROOT_NAMES: Final[frozenset[str]] = frozenset({".git", "LICENSE", TRACK_MANIFEST_FILENAME, ".gitignore"})
+_PROTECTED_ROOT_NAMES: Final[frozenset[str]] = frozenset(
+    {".git", "LICENSE", TRACK_MANIFEST_FILENAME, ".gitignore", ".book-sources"}
+)
+_SYMLINK_PRESERVING_DIRS: Final[frozenset[str]] = frozenset({".opensource", ".book-sources"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +132,7 @@ def _plan_contents_cleanup(cdir: Path) -> tuple[list[Path], list[Path]]:
 def _collect_dir_clutter(root: Path, dir_path: Path, rel_dir: str, required_files: set[str]) -> list[Path]:
     if not dir_path.is_dir():
         return []
-    if rel_dir == ".opensource":
+    if rel_dir in _SYMLINK_PRESERVING_DIRS:
         return [item for item in sorted(dir_path.iterdir()) if not item.is_symlink()]
     return [
         item
@@ -272,7 +279,7 @@ def format_scaffold_reset_plan(plan: ScaffoldResetPlan, *, applied: bool) -> str
 # 2 contents/ 원본 보존 규칙
 #   설명: 하위 폴더에 원본 바이너리(.pdf/.hwp/.zip/.epub)가 있으면 파생 텍스트(.md/metadata.json)만 지우고, 바이너리가 없는 원문 수집본(법령 조문 등)은 폴더째 보존한다.
 # 3 비-contents 영역 정리
-#   설명: .git, LICENSE, .doctree-track.yaml, .gitignore 및 프로필 표준 디렉터리/필수 파일을 제외한 루트 항목과 content_data·practice·tips·scripts 내부 잔재를 정리 대상으로 수집한다(.opensource 내 심볼릭 링크는 보존).
+#   설명: .git, LICENSE, .doctree-track.yaml, .gitignore, .book-sources 및 프로필 표준 디렉터리/필수 파일을 제외한 루트 항목과 content_data·practice·tips·scripts 내부 잔재를 정리 대상으로 수집한다(.opensource·.book-sources 내 심볼릭 링크는 보존).
 # 4 Dry-run 계획 수립
 #   설명: 기본적으로 파일을 지우지 않고 삭제·보존 목록만 결정론적으로 계산해 사용자가 눈으로 확인한 뒤 --apply를 붙이도록 한다.
 # 5 트랙 매니페스트 정규화

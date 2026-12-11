@@ -5,8 +5,12 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-11'
 # ---
+# [왜] 중복 파일(SHA-256·제목) 및 파일명 린터가 임의 유니코드·경계 입력에서도 결정적이고 순열 불변하게 동작함을 검증한다.
+# [동작] 단위·메타모픽 테스트와 Hypothesis 임의 유니코드 레코드 목록 퍼징으로 무크래시·결정성·순열 불변식을 단언한다.
+# [확인] pytest tests/content_taxonomy/test_duplicate_and_naming_linter.py --cov=doctree.content_taxonomy.duplicate_and_naming_linter --cov-branch 100% 통과.
+# [한계] 실제 디스크 파일 해시 계산은 제외하고 메타데이터 레코드 목록만 대상으로 검증한다.
 """중복·파일명 점검 단위 테스트."""
 import copy
 import inspect
@@ -254,6 +258,24 @@ class TestRunChecks(unittest.TestCase):
         ]
         noisy_same_title = checks.find_same_title_different_content(noisy_records)
         self.assertEqual([_ids(w) for w in noisy_same_title], [["id-2", "id-3"]])
+
+    @settings(max_examples=60, deadline=None)
+    @given(
+        entries=st.lists(
+            st.tuples(st.text(max_size=30), st.text(max_size=20), st.text(max_size=16)),
+            max_size=8,
+        )
+    )
+    def test_property_fuzz_run_checks_arbitrary_unicode_list_determinism(
+        self,
+        entries: list[tuple[str, str, str]],
+    ) -> None:
+        """임의 유니코드 레코드 목록(빈 목록 포함)에 대해 run_checks는 무크래시·결정적·순열 불변이다."""
+        recs = [_rec(f"id-{i}", name, folder=folder, sha256=sha) for i, (name, folder, sha) in enumerate(entries)]
+        w1 = checks.run_checks(recs)
+        w2 = checks.run_checks(list(reversed(recs)))
+        self.assertEqual(w1, checks.run_checks(recs))
+        self.assertEqual(w1, w2)
 
 
 if __name__ == "__main__":

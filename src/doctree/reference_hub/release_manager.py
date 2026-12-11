@@ -5,13 +5,13 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-10'
-# updated_date: '2026-12-10'
+# updated_date: '2026-12-11'
 # ---
 # [왜] 로컬 .opensource/<slug>/current 소스코드가 과거 스냅샷에 고착되지 않도록 최신 안정 릴리즈를 조회하고
 #   경로 이탈(Path Traversal)을 차단한 상태에서 안전하게 전개·심볼릭 링크 교체하기 위해 만든다.
 # [동작] release_strategy(github_release, github_tag, kernel_org, git_branch, manual_url)에 따라
-#   최신 릴리즈 태그와 tarball URL을 조회하고, --apply 시 임시 폴더 전개 후 current 심볼릭 링크를 교체한다.
-# [확인] tests/reference_hub/test_reference_hub.py, 100% 분기 커버리지 통과.
+#   최신 릴리즈 태그와 tarball URL을 조회하고, --apply 시 이미 최신 설치된 항목은 UNCHANGED로 건너뛰며 신규 버전만 전개·교체한다.
+# [확인] tests/reference_hub/test_release_manager.py, 100% 분기 커버리지 통과.
 # [한계] 인증 토큰(GITHUB_TOKEN/GH_TOKEN) 없이 GitHub API를 대량 호출하면 시간당 60회 레이트 제한에 걸릴 수 있다.
 from __future__ import annotations
 
@@ -243,6 +243,47 @@ def _install_extracted_tree(extract_root: Path, version_dir: Path) -> None:
     shutil.move(str(src_root), str(version_dir))
 
 
+def _is_already_synced(pkg_dir: Path, ver_dir_name: str, release: ReleaseCheckResult) -> bool:
+    if release.status != "UP_TO_DATE":
+        return False
+    link = pkg_dir / "current"
+    return (
+        (pkg_dir / ver_dir_name).is_dir()
+        and link.is_symlink()
+        and link.readlink().name == ver_dir_name
+    )
+
+
+def _apply_tarball_sync(
+    source: SourceEntry,
+    pkg_dir: Path,
+    ver_dir_name: str,
+    release: ReleaseCheckResult,
+    downloader: Callable[[str, Path], None],
+) -> SyncResult:
+    version_dir = pkg_dir / ver_dir_name
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f"doctree-oss-{source.slug}-") as tmp:
+        tmp_path = Path(tmp)
+        archive_file = tmp_path / "release.tar.gz"
+        extract_root = tmp_path / "extract"
+        extract_root.mkdir()
+        downloader(str(release.tarball_url), archive_file)
+        sha256 = compute_sha256(archive_file)
+        file_count = _safe_extract_tar(archive_file, extract_root)
+        _install_extracted_tree(extract_root, version_dir)
+    _swap_current_symlink(pkg_dir, ver_dir_name)
+    return SyncResult(
+        slug=source.slug,
+        version=release.latest_version,
+        action="SYNCED",
+        target_path=str(version_dir),
+        sha256=sha256,
+        extracted_files=file_count,
+        detail=f"current -> {ver_dir_name}",
+    )
+
+
 def sync_source_release(
     source: SourceEntry,
     store_root: Path,
@@ -260,7 +301,6 @@ def sync_source_release(
             target_path=str(store_root / source.slug / "current"),
             detail="로컬 도서 소스(book_local)는 외부 참조 인제스천 동기화 대상이 아닙니다",
         )
-    dl_fn = downloader or _download_url
     if not release.latest_version or not release.tarball_url:
         return SyncResult(
             slug=source.slug,
@@ -272,6 +312,14 @@ def sync_source_release(
     ver_dir_name = _safe_version_dirname(release.latest_version)
     pkg_dir = store_root / source.slug
     version_dir = pkg_dir / ver_dir_name
+    if _is_already_synced(pkg_dir, ver_dir_name, release):
+        return SyncResult(
+            slug=source.slug,
+            version=release.latest_version,
+            action="UNCHANGED",
+            target_path=str(version_dir),
+            detail=f"이미 최신 버전 설치됨 ({ver_dir_name})",
+        )
     if not apply:
         return SyncResult(
             slug=source.slug,
@@ -280,26 +328,27 @@ def sync_source_release(
             target_path=str(version_dir),
             detail=f"{release.installed_version or '미설치'} -> {release.latest_version}",
         )
-    pkg_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f"doctree-oss-{source.slug}-") as tmp:
-        tmp_path = Path(tmp)
-        archive_file = tmp_path / "release.tar.gz"
-        extract_root = tmp_path / "extract"
-        extract_root.mkdir()
-        dl_fn(release.tarball_url, archive_file)
-        sha256 = compute_sha256(archive_file)
-        file_count = _safe_extract_tar(archive_file, extract_root)
-        _install_extracted_tree(extract_root, version_dir)
-    _swap_current_symlink(pkg_dir, ver_dir_name)
-    return SyncResult(
-        slug=source.slug,
-        version=release.latest_version,
-        action="SYNCED",
-        target_path=str(version_dir),
-        sha256=sha256,
-        extracted_files=file_count,
-        detail=f"current -> {ver_dir_name}",
-    )
+    return _apply_tarball_sync(source, pkg_dir, ver_dir_name, release, downloader or _download_url)
+
+
+def _apply_entry_update(
+    entry: dict[str, Any],
+    result: ReleaseCheckResult | None,
+    synced_ver: str | None,
+    checked_at: str,
+) -> bool:
+    mutated = False
+    if result and result.latest_version and (
+        entry.get("latest_version") != result.latest_version
+        or entry.get("latest_checked_at") != checked_at
+    ):
+        entry["latest_version"] = result.latest_version
+        entry["latest_checked_at"] = checked_at
+        mutated = True
+    if synced_ver and entry.get("current_version") != synced_ver:
+        entry["current_version"] = synced_ver
+        mutated = True
+    return mutated
 
 
 def update_registry_versions(
@@ -309,19 +358,19 @@ def update_registry_versions(
     checked_at: str,
     synced_versions: dict[str, str] | None = None,
 ) -> None:
-    """최신 릴리즈 점검·동기화 결과를 registry.yaml에 원자적으로 반영한다."""
+    """최신 릴리즈 점검·동기화 결과를 실제 변경이 있을 때만 registry.yaml에 원자적으로 반영한다."""
     raw_text = registry_path.read_text(encoding="utf-8")
     header_lines = list(itertools.takewhile(lambda line: line.startswith("#"), raw_text.splitlines()))
     data = yaml.safe_load(raw_text)
     result_map = {r.slug: r for r in results}
     synced = synced_versions or {}
+    mutated = False
     for entry in data.get("sources", []):
         slug = str(entry["slug"])
-        if slug in result_map and result_map[slug].latest_version:
-            entry["latest_version"] = result_map[slug].latest_version
-            entry["latest_checked_at"] = checked_at
-        if slug in synced:
-            entry["current_version"] = synced[slug]
+        if _apply_entry_update(entry, result_map.get(slug), synced.get(slug), checked_at):
+            mutated = True
+    if not mutated:
+        return
     prefix = "\n".join(header_lines) + ("\n" if header_lines else "")
     body = yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120)
     atomic_write_text(registry_path, prefix + body)

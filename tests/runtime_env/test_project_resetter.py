@@ -5,8 +5,12 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-30'
-# updated_date: '2026-11-30'
+# updated_date: '2026-12-11'
 # ---
+# [왜] doctree scaffold --reset이 파생 산출물만 정리하고 contents 원본, .opensource/.book-sources 심볼릭 링크를 멱등하게 보존함을 검증한다.
+# [동작] 오염된 트랙 픽스처, 보호 경로 차단, 서브프로세스 E2E 및 Hypothesis 임의 심볼릭 링크 보존·2회 실행 멱등성을 단언한다.
+# [확인] pytest tests/runtime_env/test_project_resetter.py --cov=doctree.runtime_env.project_resetter --cov-branch 100% 통과.
+# [한계] 실제 워크스페이스 트랙에 대한 파괴적 --apply는 실행하지 않고 격리된 임시 디렉토리에서만 수행한다.
 """프로젝트 뼈대 초기화(`project_resetter.py` 및 `doctree scaffold --reset`) 단위·통합·E2E 테스트."""
 from __future__ import annotations
 
@@ -14,11 +18,14 @@ import io
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 import yaml
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from rich.console import Console
 
 from doctree import runtime_env
@@ -76,11 +83,16 @@ def _build_dirty_handcrafted_track(track_dir: Path, ext_lib_target: Path) -> Non
     (track_dir / "scripts" / "old_cli.py").write_text("print(1)\n", encoding="utf-8")
     (track_dir / "scripts" / "run.sh").write_text("#!/usr/bin/env bash\necho old\n", encoding="utf-8")
 
-    # .opensource: 심볼릭 링크는 보존, 일반 파일은 삭제 대상
+    # .opensource & .book-sources: 심볼릭 링크는 보존, 일반 파일은 삭제 대상
     oss = track_dir / ".opensource"
     oss.mkdir()
     os.symlink(ext_lib_target, oss / "googletest")
     (oss / "stray_note.txt").write_text("remove me\n", encoding="utf-8")
+
+    books = track_dir / ".book-sources"
+    books.mkdir()
+    os.symlink(ext_lib_target, books / "Pro-Spring-7")
+    (books / "stray_book_note.txt").write_text("remove me\n", encoding="utf-8")
 
     # contents/: (1) PDF+파생 .md, (2) 법령 텍스트 원문, (3) 하위 폴더만 있는 레퍼런스, (4) 빈 폴더, (5) 루트 파일/매니페스트, (6) 중첩 .ocr
     cdir = track_dir / "contents"
@@ -114,6 +126,8 @@ def _assert_clean_handcrafted_skeleton(track: Path) -> None:
     assert (track / "LICENSE").is_file()
     assert (track / ".opensource" / "googletest").is_symlink()
     assert not (track / ".opensource" / "stray_note.txt").exists()
+    assert (track / ".book-sources" / "Pro-Spring-7").is_symlink()
+    assert not (track / ".book-sources" / "stray_book_note.txt").exists()
     assert not (track / "CMakeLists.txt").exists()
     assert list((track / "content_data").iterdir()) == []
     assert list((track / "practice").iterdir()) == []
@@ -145,6 +159,9 @@ def test_plan_and_apply_scaffold_reset_preserves_raw_and_git(tmp_path: Path) -> 
     assert {"CMakeLists.txt", "contents/BookBin/BookBin.md", "contents/EmptyBookDir"} <= set(dry_plan.removed_paths)
     assert {"contents/BookBin/BookBin.pdf", "contents/LawStatute", "contents/CppRefHtml"} <= set(dry_plan.preserved_raw_items)
     assert ".opensource/googletest" not in dry_plan.removed_paths
+    assert ".book-sources" not in dry_plan.removed_paths
+    assert ".book-sources/Pro-Spring-7" not in dry_plan.removed_paths
+    assert ".book-sources/stray_book_note.txt" in dry_plan.removed_paths
     assert (track / "CMakeLists.txt").is_file()
     assert "... 외 " in format_scaffold_reset_plan(dry_plan, applied=False)
 
@@ -308,3 +325,76 @@ def test_cli_scaffold_reset_flags_and_subprocess_e2e(tmp_path: Path) -> None:
     )
     assert res_check.returncode == 0, res_check.stderr
     assert "✅ 프로젝트 레이아웃 검증 통과" in res_check.stdout
+
+
+_SYMLINK_NAME = st.from_regex(r"[A-Za-z0-9가-힣][A-Za-z0-9가-힣 _-]{0,16}", fullmatch=True).filter(
+    lambda s: s.strip() == s
+)
+
+
+def _snapshot_tree(root: Path) -> dict[str, tuple[str, bytes | str]]:
+    snap: dict[str, tuple[str, bytes | str]] = {}
+    for p in sorted(root.rglob("*")):
+        rel = p.relative_to(root).as_posix()
+        if p.is_symlink():
+            snap[rel] = ("symlink", os.readlink(p))
+        elif p.is_file():
+            snap[rel] = ("file", p.read_bytes())
+        elif p.is_dir():
+            snap[rel] = ("dir", "")
+    return snap
+
+
+@pytest.mark.unit
+@settings(max_examples=30, deadline=None)
+@given(
+    book_links=st.lists(_SYMLINK_NAME, min_size=1, max_size=4, unique=True),
+    oss_links=st.lists(_SYMLINK_NAME, min_size=1, max_size=4, unique=True),
+)
+def test_property_resetter_preserves_book_and_oss_symlinks_and_is_idempotent(
+    book_links: list[str],
+    oss_links: list[str],
+) -> None:
+    """임의 .book-sources/* 및 .opensource/* 심볼릭 링크는 절대 삭제되지 않으며 2회 --reset --apply는 완전 멱등이다."""
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp)
+        ws = base / "ws"
+        target_pool = base / "targets"
+        track = ws / "demo-track"
+        (track / ".book-sources").mkdir(parents=True)
+        (track / ".opensource").mkdir(parents=True)
+        target_pool.mkdir(parents=True)
+
+        for name in book_links:
+            dst = target_pool / f"book_{name}"
+            dst.mkdir(exist_ok=True)
+            os.symlink(dst, track / ".book-sources" / name)
+        for name in oss_links:
+            dst = target_pool / f"oss_{name}"
+            dst.mkdir(exist_ok=True)
+            os.symlink(dst, track / ".opensource" / name)
+        (track / ".book-sources" / "stray.txt").write_text("junk\n", encoding="utf-8")
+        (track / ".opensource" / "stray.txt").write_text("junk\n", encoding="utf-8")
+        (track / "unexpected_root.tmp").write_text("junk\n", encoding="utf-8")
+
+        opts = ScaffoldResetOptions(workspace_dir=ws)
+        plan0 = plan_scaffold_reset("handcrafted", track, options=opts)
+        assert ".book-sources" not in plan0.removed_paths
+        assert ".opensource" not in plan0.removed_paths
+        for name in book_links:
+            assert f".book-sources/{name}" not in plan0.removed_paths
+        for name in oss_links:
+            assert f".opensource/{name}" not in plan0.removed_paths
+
+        apply_scaffold_reset("handcrafted", track, options=opts)
+        state_after_1 = _snapshot_tree(track)
+        for name in book_links:
+            assert (track / ".book-sources" / name).is_symlink()
+        for name in oss_links:
+            assert (track / ".opensource" / name).is_symlink()
+        assert not (track / ".book-sources" / "stray.txt").exists()
+        assert not (track / ".opensource" / "stray.txt").exists()
+
+        plan2 = apply_scaffold_reset("handcrafted", track, options=opts)
+        assert plan2.removed_paths == ()
+        assert _snapshot_tree(track) == state_after_1

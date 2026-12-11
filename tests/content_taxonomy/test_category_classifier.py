@@ -5,8 +5,12 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-11'
 # ---
+# [왜] 고정 분류 트리와 Drive ID 배정표의 스키마 검증·보존 법칙·순열 불변성·임의 유니코드 결정성을 오프라인으로 검증한다.
+# [동작] YAML 로더 오류 분기, NFD/NFC 승격 메타모픽 및 Hypothesis 임의 유니코드 경계 입력 테스트를 실행한다.
+# [확인] pytest tests/content_taxonomy/test_category_classifier.py --cov=doctree.content_taxonomy.category_classifier --cov-branch 100% 통과.
+# [한계] 실제 Google Drive API 호출은 포함하지 않으며 로컬 레코드 사전으로만 검증한다.
 """Offline checks for the fixed taxonomy and explicit Drive-ID assignments."""
 
 import unicodedata
@@ -438,4 +442,29 @@ def test_nfc_nfd_file_id_canonicalization_and_assignment_promotion_metamorphic(
     after = classify_records(records, promoted_catalog, strict=True)
     assert len(after.unclassified) == 0
     assert [item.category_id for item in after.contents] == ["cs.algorithms", "cs.os"]
+
+
+@settings(max_examples=80, deadline=None)
+@given(
+    raw_id=st.text(max_size=40),
+    raw_name=st.text(max_size=40),
+    raw_folder=st.text(max_size=40),
+)
+def test_property_fuzz_classify_records_unicode_edge_determinism(
+    raw_id: str,
+    raw_name: str,
+    raw_folder: str,
+) -> None:
+    """임의 유니코드·공백·빈 입력에 대해 classify_records가 결정적이며 예상치 못한 예외 없이 동작함을 검증한다."""
+    rec_nfd = [{"id": unicodedata.normalize("NFD", raw_id), "name": unicodedata.normalize("NFD", raw_name), "folder_path": raw_folder}]
+    rec_nfc = [{"id": unicodedata.normalize("NFC", raw_id), "name": unicodedata.normalize("NFC", raw_name), "folder_path": unicodedata.normalize("NFC", raw_folder)}]
+    try:
+        res_nfd = classify_records(rec_nfd, _FUZZ_CATALOG, strict=False)
+    except ClassificationError:
+        with pytest.raises(ClassificationError):
+            classify_records(rec_nfc, _FUZZ_CATALOG, strict=False)
+        return
+    res_nfc = classify_records(rec_nfc, _FUZZ_CATALOG, strict=False)
+    assert format_classification_summary(res_nfd) == format_classification_summary(res_nfc)
+    assert classify_records(rec_nfc, _FUZZ_CATALOG, strict=False) == res_nfc
 

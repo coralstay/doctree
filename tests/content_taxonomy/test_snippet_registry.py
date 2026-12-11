@@ -5,13 +5,18 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-11'
 # ---
+# [왜] 실습 코드 내 [[snippet]] / @snippet 추출·SHA-256 검증·내보내기가 임의 유니코드 입력에서도 결정적이고 무크래시임을 검증한다.
+# [동작] 스니펫 레지스트리 생애주기, CLI 출력, 그리고 Hypothesis 임의 유니코드 마커·파일 추출 프로퍼티를 단언한다.
+# [확인] pytest tests/content_taxonomy/test_snippet_registry.py --cov=doctree.content_taxonomy.snippet_registry --cov-branch 100% 통과.
+# [한계] 실제 블로그 원격 배포가 아니라 로컬 tips/posts/ 마크다운 생성까지만 검증한다.
 """[[snippet]] / @snippet 추출, SHA-256 인간 검증 레지스트리 및 마크다운·블로그 내보내기(snippet_registry.py) 테스트."""
 from __future__ import annotations
 
 import io
 import json
+import tempfile
 import unicodedata
 from pathlib import Path
 from unittest.mock import patch
@@ -242,3 +247,35 @@ def test_property_fuzz_snippet_marker_nfc_and_symbol_invariants(desc: str, func_
 
     sym = _extract_symbol_name(f"def kata_{func_suffix}():\n    return 1\n", desc)
     assert sym == f"kata_{func_suffix}"
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    raw_line=st.text(max_size=80),
+    raw_code=st.text(max_size=120),
+    raw_desc=st.text(max_size=40),
+)
+def test_property_fuzz_snippet_helpers_arbitrary_unicode_no_crash(
+    raw_line: str,
+    raw_code: str,
+    raw_desc: str,
+) -> None:
+    """임의 유니코드·제어문자 입력에 대해 마커 파싱·심볼 추출·파일 스캔이 결정적이고 무크래시이며 NFC를 유지한다."""
+    parsed = _parse_marker_description(raw_line)
+    assert _parse_marker_description(raw_line) == parsed
+    if parsed is not None:
+        assert unicodedata.is_normalized("NFC", parsed)
+
+    sym = _extract_symbol_name(raw_code, raw_desc)
+    assert _extract_symbol_name(raw_code, raw_desc) == sym
+    assert unicodedata.is_normalized("NFC", sym)
+
+    safe_code = raw_code.encode("utf-8", errors="ignore").decode("utf-8")
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sample = root / "practice" / "book" / "ch1" / "sec1" / "main.py"
+        sample.parent.mkdir(parents=True)
+        sample.write_text(safe_code, encoding="utf-8")
+        first = _extract_snippets_from_file(sample, root)
+        second = _extract_snippets_from_file(sample, root)
+        assert first == second

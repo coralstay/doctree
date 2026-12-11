@@ -5,8 +5,12 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-11'
 # ---
+# [왜] 프로젝트 레이아웃 프로필 YAML의 스키마·필수 디렉토리(.opensource·.book-sources 포함)·원자적 저장 계약을 검증한다.
+# [동작] 실제 config/project_layout_profiles.yaml 조회, CLI 입출력, 경계 오류 및 Hypothesis 상태 머신 테스트를 실행한다.
+# [확인] pytest tests/runtime_env/test_layout_profile_store.py --cov=doctree.runtime_env.layout_profile_store --cov-branch 100% 통과.
+# [한계] 실제 파일시스템 권한 오류는 unittest.mock.patch로 시뮬레이션한다.
 """프로젝트 레이아웃 프로필 저장소(layout_profile_store.py) 및 `doctree layout` CLI 입출력 단위·통합 테스트."""
 from __future__ import annotations
 
@@ -94,13 +98,14 @@ def test_load_real_project_layout_profiles_and_query_formats():
         "scripts",
         "tips",
         ".opensource",
+        ".book-sources",
     ]
 
 
 def test_handcrafted_mandatory_directories_cannot_be_removed(sample_layout_file: Path):
-    """handcrafted 필수 6개 디렉토리는 CLI로 제거할 수 없고, 사용자 지시에 의한 추가 디렉토리는 허용된다."""
+    """handcrafted 필수 7개 디렉토리는 CLI로 제거할 수 없고, 사용자 지시에 의한 추가 디렉토리는 허용된다."""
     before = sample_layout_file.read_text(encoding="utf-8")
-    for mandatory in ("content_data", "contents", "practice", "scripts", "tips", ".opensource"):
+    for mandatory in ("content_data", "contents", "practice", "scripts", "tips", ".opensource", ".book-sources"):
         with pytest.raises(ClassificationError, match="필수 디렉토리는 제거할 수 없습니다"):
             remove_layout_items(sample_layout_file, "handcrafted", "directories", [mandatory])
     assert sample_layout_file.read_text(encoding="utf-8") == before

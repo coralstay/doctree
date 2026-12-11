@@ -5,8 +5,12 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-11'
 # ---
+# [왜] 로컬 트랙이 레이아웃 프로필 규격(표준 디렉토리·문서·scripts/*.sh·.gitignore)을 멱등하게 생성·검증하도록 보장한다.
+# [동작] project_layout_profiles.yaml과 .doctree-track.yaml을 읽어 디렉토리·템플릿 파일·실행 스크립트·.gitignore를 원자적으로 생성·검사한다.
+# [확인] tests/runtime_env/test_project_scaffolder.py 단위·Hypothesis·셸 스크립트 실행 테스트 통과.
+# [한계] 생성되는 scripts/run.sh·test.sh의 C++ 실행 분기는 시스템 clang++ 존재를 전제로 한다.
 """로컬 워크스페이스 프로젝트 디렉토리·필수 파일·실행 스크립트·gitignore 구조 강제 생성기 (Step 2: doctree scaffold)."""
 from __future__ import annotations
 
@@ -57,6 +61,7 @@ _FILE_TEMPLATES: Final[Mapping[str, str]] = MappingProxyType({  # ---- 1
 - `scripts/`: 실습 실행·테스트·초기화·역추적·스니펫 도구
 - `tips/`: `[[snippet]]` / `@snippet` 마커로 추출된 퍼블리시 전 스니펫 레지스트리(`snippets_registry.json`), 대시보드(`snippets.md`), 블로그 원고(`posts/`)
 - `.opensource/`: 실습에 참고·연동하는 외부 오픈소스 저장소
+- `.book-sources/`: 도서 부록·예제 코드 저장소 심볼릭 링크 (판본 고정)
 """,
     "PROJECT_STRUCTURE.md": """\
 # {project_name} 디렉토리 및 아키텍처 규격 (`{profile}`)
@@ -69,8 +74,9 @@ _FILE_TEMPLATES: Final[Mapping[str, str]] = MappingProxyType({  # ---- 1
 4. `scripts/`: 실습 실행·테스트·초기화·역추적·스니펫 도구
 5. `tips/`: 퍼블리시 전 스니펫 검증 레지스트리(`snippets_registry.json`), 마크다운 대시보드(`snippets.md`), 승인된 포스트 초안(`posts/`)
 6. `.opensource/`: 실습에 참고·연동하는 외부 오픈소스 저장소
+7. `.book-sources/`: 도서 부록·예제 코드 저장소 심볼릭 링크 (판본 고정)
 
-위 6개 외의 디렉토리는 스캐폴딩이 생성·삭제·이동하지 않습니다.
+위 7개 외의 디렉토리는 스캐폴딩이 생성·삭제·이동하지 않습니다.
 """,
     "PRACTICE_GUIDE.md": """\
 # {project_name} 수련(Kata) 실습 가이드
@@ -102,13 +108,17 @@ if [ -d "$target" ]; then
   if [ -f "$target/main.py" ]; then
     exec python3 "$target/main.py" "$@"
   elif [ -f "$target/main.cpp" ]; then
-    out="$(mktemp -d)/a.out"
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf -- "$tmp_dir"' EXIT
+    out="$tmp_dir/a.out"
     clang++ -std=c++20 -O2 "$target/main.cpp" -o "$out"
-    exec "$out" "$@"
+    rc=0
+    "$out" "$@" || rc=$?
+    exit "$rc"
   elif [ -f "$target/main.java" ]; then
     exec java "$target/main.java" "$@"
   elif [ -f "$target/main.sql" ]; then
-    cat "$target/main.sql"
+    cat -- "$target/main.sql"
     exit 0
   fi
 fi
@@ -135,13 +145,17 @@ if [ -d "$target" ]; then
   if [ -f "$target/test.py" ]; then
     exec python3 "$target/test.py"
   elif [ -f "$target/test.cpp" ]; then
-    out="$(mktemp -d)/test_bin"
+    tmp_dir="$(mktemp -d)"
+    trap 'rm -rf -- "$tmp_dir"' EXIT
+    out="$tmp_dir/test_bin"
     clang++ -std=c++20 -O2 "$target/test.cpp" -o "$out"
-    exec "$out"
+    rc=0
+    "$out" || rc=$?
+    exit "$rc"
   elif [ -f "$target/test.java" ]; then
     exec java "$target/test.java"
   elif [ -f "$target/test.sql" ]; then
-    grep -qiE "SELECT|CREATE|INSERT|EXPLAIN" "$target/test.sql"
+    grep -qiE "SELECT|CREATE|INSERT|EXPLAIN" -- "$target/test.sql"
     echo "SQL test verified: $target/test.sql"
     exit 0
   fi
@@ -174,11 +188,11 @@ reset_kata_dir() {
   local kdir="$1"
   local skel="$kdir/.skeleton"
   [ -d "$skel" ] || return 0
+  local src base
   for src in "$skel"/*; do
     [ -f "$src" ] || continue
-    local base
-    base="$(basename "$src")"
-    cp -f "$src" "$kdir/$base"
+    base="$(basename -- "$src")"
+    cp -f -- "$src" "$kdir/$base"
     chmod 644 "$kdir/$base"
   done
   echo "초기화 완료: $kdir"
@@ -187,9 +201,13 @@ reset_kata_dir() {
 if [ -d "$target/.skeleton" ]; then
   reset_kata_dir "$target"
 else
-  find "$target" -type d -name ".skeleton" | sort | while read -r sdir; do
-    reset_kata_dir "$(dirname "$sdir")"
-  done
+  find_target="$target"
+  case "$find_target" in
+    -*) find_target="./$find_target" ;;
+  esac
+  while IFS= read -r -d '' sdir; do
+    reset_kata_dir "$(dirname -- "$sdir")"
+  done < <(find "$find_target" -type d -name ".skeleton" -print0 | LC_ALL=C sort -z)
 fi
 """,
     "scripts/locate.sh": """\
@@ -200,7 +218,7 @@ query="${1:---tree}"
 if [ "$query" = "--tree" ]; then
   find practice content_data -maxdepth 4 2>/dev/null | sort
 else
-  grep -rn "$query" practice content_data 2>/dev/null || true
+  grep -rn -- "$query" practice content_data 2>/dev/null || true
 fi
 """,
     "scripts/snippets.sh": """\
@@ -211,7 +229,7 @@ if command -v doctree >/dev/null 2>&1; then
   exec doctree snippet "$@"
 fi
 query="${1:-@snippet}"
-grep -rn "$query" practice tips 2>/dev/null || true
+grep -rn -- "$query" practice tips 2>/dev/null || true
 """,
     "scripts/help.sh": """\
 #!/usr/bin/env bash

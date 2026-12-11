@@ -5,12 +5,12 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-10'
-# updated_date: '2026-12-10'
+# updated_date: '2026-12-11'
 # ---
 # [왜] command_dispatcher.py의 복잡도를 늘리지 않으면서 doctree 라이브 SSOT 포인터 기반의
 #   doctree oss 하위 명령(find·render·check·sync)을 사람용 표 + 에이전트용 --json으로 제공한다.
 # [동작] register_oss_subparser가 argparse 하위 파서를 등록하고, 각 핸들러가 registry.yaml의
-#   doctree_pointers를 따라 검색·인덱스 생성·최신 릴리즈 점검·원자적 동기화를 실행한다.
+#   doctree_pointers를 따라 검색·멱등 인덱스 생성/드리프트 검증(--check)·최신 릴리즈 점검·원자적 동기화를 실행한다.
 # [확인] tests/doctree_cli/test_oss_cli_handlers.py, 100% 분기 커버리지 통과.
 # [한계] 네트워크 점검(check)·다운로드(sync --apply)는 외부 GitHub/kernel.org 연결 상태와 레이트 제한의 영향을 받는다.
 from __future__ import annotations
@@ -115,31 +115,50 @@ def handle_oss_find(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_render_human(summary: dict[str, Any], *, check: bool) -> None:
+    if check and summary["drifted_files"]:
+        console.print(
+            f"❌ 공개 인덱스 드리프트 감지 ({len(summary['drifted_files'])}건): "
+            f"{', '.join(summary['drifted_files'])}",
+            markup=False,
+        )
+        return
+    if check:
+        label = "✅ 공개 인덱스 드리프트 없음"
+    elif summary["changed"]:
+        label = "✅ 공개 인덱스 생성 완료"
+    else:
+        label = "✅ 공개 인덱스 최신 상태 유지 (변경 없음)"
+    console.print(
+        f"{label}: 서지·코퍼스 {summary['mapped_items']}/{summary['total_items']}건 "
+        f"(Drive {summary['drive_items']} + 로컬 {summary['local_corpus_items']}) · "
+        f"정준 분류 {summary['total_categories']}개 · 외부 참조 {summary['external_sources']}종 + "
+        f"로컬 도서 부록 {summary['book_local_sources']}종 · 표준 {summary['total_standards']}종",
+        markup=False,
+    )
+    console.print(f"   MD  : {summary['md_path']}", markup=False)
+    console.print(f"   JSON: {summary['json_path']}", markup=False)
+
+
 def handle_oss_render(args: argparse.Namespace, *, now_fn: Callable[[], datetime]) -> int:
-    """doctree 라이브 포인터 기준으로 OFFICIAL_DOCS_AND_SOURCES.md 및 index.json을 재생성한다."""
+    """doctree 라이브 포인터 기준으로 OFFICIAL_DOCS_AND_SOURCES.md 및 index.json을 재생성하거나 드리프트를 검사한다."""
     summary = write_reference_indexes(
         Path(args.registry),
         generated_at=now_fn().strftime("%Y-%m-%d %H:%M:%S %Z").strip(),
+        check=args.check,
     )
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2))
     else:
-        console.print(
-            f"✅ 공개 인덱스 생성 완료: 서지·코퍼스 {summary['mapped_items']}/{summary['total_items']}건 "
-            f"(Drive {summary['drive_items']} + 로컬 {summary['local_corpus_items']}) · "
-            f"정준 분류 {summary['total_categories']}개 · 외부 참조 {summary['external_sources']}종 + "
-            f"로컬 도서 부록 {summary['book_local_sources']}종 · 표준 {summary['total_standards']}종",
-            markup=False,
-        )
-        console.print(f"   MD  : {summary['md_path']}", markup=False)
-        console.print(f"   JSON: {summary['json_path']}", markup=False)
+        _print_render_human(summary, check=args.check)
     has_issue = bool(
         summary["unmapped_categories"]
         or summary["unmapped_items"]
         or summary["broken_symlinks"]
         or summary["track_mismatches"]
     )
-    return 1 if (args.strict and has_issue) else 0
+    has_drift = bool(args.check and summary["drifted_files"])
+    return 1 if (has_drift or (args.strict and has_issue)) else 0
 
 
 def _print_check_results(results: list[ReleaseCheckResult]) -> None:
@@ -200,9 +219,9 @@ def handle_oss_sync(args: argparse.Namespace, *, now_fn: Callable[[], datetime])
         sync_source_release(src, registry.store_root_for(workspace_root, src), chk, apply=args.apply)
         for src, chk in selected
     ]
-    if args.apply and outcomes:
+    synced_map = {o.slug: o.version for o in outcomes if o.action == "SYNCED" and o.version}
+    if args.apply and synced_map:
         checked_at = now_fn().strftime("%Y-%m-%d %H:%M:%S %Z").strip()
-        synced_map = {o.slug: o.version for o in outcomes if o.action == "SYNCED" and o.version}
         update_registry_versions(reg_path, checks, checked_at=checked_at, synced_versions=synced_map)
         write_reference_indexes(reg_path, generated_at=checked_at)
     if args.json:
@@ -238,8 +257,9 @@ def register_oss_subparser(
     _add_common_opts(p_find)
     p_find.set_defaults(func=handle_oss_find)
 
-    p_render = oss_sub.add_parser("render", help="공개 OFFICIAL_DOCS_AND_SOURCES.md 및 index.json 재생성", formatter_class=formatter_class)
+    p_render = oss_sub.add_parser("render", help="공개 OFFICIAL_DOCS_AND_SOURCES.md 및 index.json 재생성 또는 드리프트 검사", formatter_class=formatter_class)
     _add_common_opts(p_render)
+    p_render.add_argument("--check", action="store_true", help="디스크에 쓰지 않고 기존 공개 인덱스와의 드리프트만 검사 (불일치 시 종료 코드 1)")
     p_render.add_argument("--strict", action="store_true", help="미매핑·깨진 심볼릭 링크·2트랙 경로 오염 발견 시 종료 코드 1")
     p_render.set_defaults(func=lambda a: handle_oss_render(a, now_fn=now_fn))
 

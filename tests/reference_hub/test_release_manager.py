@@ -5,16 +5,17 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-10'
-# updated_date: '2026-12-10'
+# updated_date: '2026-12-11'
 # ---
-# [왜] GitHub Releases/Tags·kernel.org 조회, 프리릴리즈 제외, 경로 이탈 차단 및 원자적 current 교체를 검증한다.
-# [동작] 모킹 HTTP 응답과 인메모리 tar.gz 아카이브로 정상·오류·공격 시나리오를 단언한다.
-# [확인] pytest tests/reference_hub/test_release_manager.py --cov=doctree.reference_hub.release_manager 100% 통과.
+# [왜] GitHub Releases/Tags·kernel.org 조회, 프리릴리즈 제외, 경로 이탈 차단, UNCHANGED 멱등성 및 무변이 레지스트리 보존을 검증한다.
+# [동작] 모킹 HTTP 응답·인메모리 tar.gz 아카이브·Hypothesis 무작위 입력으로 정상·오류·공격·멱등 시나리오를 단언한다.
+# [확인] pytest tests/reference_hub/test_release_manager.py --cov=doctree.reference_hub.release_manager --cov-branch 100% 통과.
 # [한계] 실제 GitHub API 호출은 모킹으로 대체한다.
 from __future__ import annotations
 
 import io
 import tarfile
+import tempfile
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,8 @@ from unittest import mock
 
 import pytest
 import yaml
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from doctree.reference_hub import (
     ReleaseCheckResult,
@@ -31,7 +34,7 @@ from doctree.reference_hub import (
     sync_source_release,
     update_registry_versions,
 )
-from doctree.reference_hub.release_manager import _download_url
+from doctree.reference_hub.release_manager import _download_url, _safe_version_dirname
 
 
 def _make_source(
@@ -221,6 +224,17 @@ def test_sync_source_release_security_and_registry_update(tmp_path: Path) -> Non
     assert res2.action == "SYNCED"
     assert (store / "valkey" / "current" / "a.txt").read_text(encoding="utf-8") == "1"
 
+    # 이미 최신 버전이 current에 설치된 UP_TO_DATE 상태는 다운로더를 호출하지 않고 UNCHANGED를 반환한다.
+    up_to_date = ReleaseCheckResult("valkey", "9.0.0", "9.0.0", "UP_TO_DATE", src.upstream_url, "https://example.com/v9.tar.gz")
+    res_unchanged = sync_source_release(
+        src,
+        store,
+        up_to_date,
+        apply=True,
+        downloader=lambda _u, _d: (_ for _ in ()).throw(AssertionError("must not re-download UP_TO_DATE")),
+    )
+    assert res_unchanged.action == "UNCHANGED"
+
     with pytest.raises(ValueError, match="경로 이탈"):
         sync_source_release(
             src, store, rel, apply=True, downloader=lambda _u, d: _make_tar_gz(d, {"../escape.txt": b"x"})
@@ -240,7 +254,73 @@ def test_sync_source_release_security_and_registry_update(tmp_path: Path) -> Non
     parsed = yaml.safe_load(reg_hdr.read_text(encoding="utf-8"))
     assert parsed["sources"][0]["current_version"] == "9.0.0"
 
+    # 동일 입력으로 재호출 시 0바이트·동일 mtime 멱등성을 보장한다.
+    hdr_bytes = reg_hdr.read_bytes()
+    hdr_mtime = reg_hdr.stat().st_mtime_ns
+    update_registry_versions(reg_hdr, [rel], checked_at="2026-12-10", synced_versions={"valkey": "9.0.0"})
+    assert reg_hdr.read_bytes() == hdr_bytes
+    assert reg_hdr.stat().st_mtime_ns == hdr_mtime
+
+    # 변경 사항이 없는 no-header 파일은 디스크를 건드리지 않으며, 실제 변경이 있으면 헤더 없이 저장한다.
     reg_no_hdr = tmp_path / "no_hdr.yaml"
     reg_no_hdr.write_text(yaml.safe_dump({"sources": [{"slug": "other"}]}), encoding="utf-8")
+    no_hdr_mtime = reg_no_hdr.stat().st_mtime_ns
     update_registry_versions(reg_no_hdr, [rel], checked_at="2026-12-10")
-    assert yaml.safe_load(reg_no_hdr.read_text(encoding="utf-8"))["sources"][0]["slug"] == "other"
+    assert reg_no_hdr.stat().st_mtime_ns == no_hdr_mtime
+
+    reg_no_hdr_mut = tmp_path / "no_hdr_mut.yaml"
+    reg_no_hdr_mut.write_text(yaml.safe_dump({"sources": [{"slug": "valkey"}]}), encoding="utf-8")
+    update_registry_versions(reg_no_hdr_mut, [rel], checked_at="2026-12-10")
+    assert yaml.safe_load(reg_no_hdr_mut.read_text(encoding="utf-8"))["sources"][0]["latest_version"] == "9.0.0"
+    assert not reg_no_hdr_mut.read_text(encoding="utf-8").startswith("#")
+
+
+@pytest.mark.unit
+@settings(max_examples=60, deadline=None)
+@given(
+    slug=st.from_regex(r"[A-Za-z0-9][A-Za-z0-9._-]{0,20}", fullmatch=True),
+    version=st.text(min_size=1, max_size=30),
+    apply_flag=st.booleans(),
+)
+def test_property_release_manager_book_local_immutable_and_safe_dirname(
+    slug: str,
+    version: str,
+    apply_flag: bool,
+) -> None:
+    """임의 버전 문자열은 경로 이탈 없이 정제되고, book_local 소스는 항상 SKIPPED·무변이 불변식을 지킨다."""
+    safe_dir = _safe_version_dirname(version)
+    assert "/" not in safe_dir
+    assert ".." not in safe_dir
+    assert _safe_version_dirname(safe_dir) == safe_dir
+
+    with tempfile.TemporaryDirectory() as tmp:
+        book_store = Path(tmp) / ".book-sources"
+        book_src = SourceEntry(
+            slug=slug,
+            name=slug,
+            category="books",
+            release_strategy="github_release",
+            upstream_repo="org/repo",
+            tag_prefix=None,
+            upstream_url="https://github.com/org/repo",
+            official_docs=(),
+            standards=(),
+            tracks=(),
+            current_version="v1",
+            latest_version=None,
+            latest_checked_at=None,
+            local_path=f".book-sources/{slug}/current",
+            doc_paths=(),
+            ingestion_track="book_local",
+        )
+        chk = check_source_release(book_src, book_store, fetcher=lambda _u: (_ for _ in ()).throw(AssertionError("net")))
+        assert chk.status == "LOCAL_IMMUTABLE"
+        res = sync_source_release(
+            book_src,
+            book_store,
+            chk,
+            apply=apply_flag,
+            downloader=lambda _u, _d: (_ for _ in ()).throw(AssertionError("dl")),
+        )
+        assert res.action == "SKIPPED"
+        assert not book_store.exists()

@@ -5,12 +5,19 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-11'
 # ---
+# [왜] 프로젝트 스캐폴더의 7대 표준 디렉토리 생성·보존·검증, 생성된 scripts/*.sh의 임시 폴더 누수 방지 및 공백·유니코드 경로 멱등성을 검증한다.
+# [동작] handcrafted/toolchain 스캐폴딩, Hypothesis NFD/NFC 정규화, 실제 bash 실행(run/test/reset/locate/snippets/help)을 단언한다.
+# [확인] pytest tests/runtime_env/test_project_scaffolder.py --cov=doctree.runtime_env.project_scaffolder --cov-branch 100% 통과.
+# [한계] C++ 컴파일 경로(run.sh/test.sh)는 시스템 clang++가 있을 때 실제 컴파일·실행까지 검증한다.
 """프로젝트 구조 스캐폴딩 생성기(project_scaffolder.py) 및 `doctree scaffold` CLI 단위·통합 테스트."""
 from __future__ import annotations
 
 import io
+import os
+import shutil
+import subprocess
 import unicodedata
 from pathlib import Path
 from unittest.mock import patch
@@ -42,7 +49,8 @@ def test_scaffold_handcrafted_research_toolchain_and_idempotency(tmp_path: Path)
     # 2) 최초 스캐폴딩 실행
     res1 = scaffold_project("handcrafted", proj)
     assert res1.profile == "handcrafted"
-    assert set(res1.created_dirs) == {"content_data", "contents", "practice", "scripts", "tips", ".opensource"}
+    expected_dirs = {"content_data", "contents", "practice", "scripts", "tips", ".opensource", ".book-sources"}
+    assert set(res1.created_dirs) == expected_dirs
     assert res1.existing_dirs == ()
     assert ".gitignore" in res1.created_files
     assert "scripts/run.sh" in res1.created_files
@@ -62,7 +70,7 @@ def test_scaffold_handcrafted_research_toolchain_and_idempotency(tmp_path: Path)
 
     res2 = scaffold_project("handcrafted", proj, overwrite=False)
     assert res2.created_dirs == ()
-    assert set(res2.existing_dirs) == {"content_data", "contents", "practice", "scripts", "tips", ".opensource"}
+    assert set(res2.existing_dirs) == expected_dirs
     assert "README.md" in res2.preserved_files
     assert ".gitignore" in res2.preserved_files
     assert readme_path.read_text(encoding="utf-8") == "# Custom Handcrafted Readme\n"
@@ -100,7 +108,7 @@ def test_scaffold_handcrafted_research_toolchain_and_idempotency(tmp_path: Path)
 
 
 def test_handcrafted_profile_creates_only_six_dirs_and_leaves_extra_dirs_untouched(tmp_path: Path):
-    """handcrafted 프로필은 6개 최상위 디렉토리만 생성하고, 그 외 기존 디렉토리는 생성·삭제·변경하지 않는다."""
+    """handcrafted 프로필은 7개 최상위 디렉토리만 생성하고, 그 외 기존 디렉토리는 생성·삭제·변경하지 않는다."""
     proj = tmp_path / "handcrafted-extra"
     extra_top = proj / "cmake-build-debug"
     extra_nested = proj / "content_data" / "ml"
@@ -110,14 +118,16 @@ def test_handcrafted_profile_creates_only_six_dirs_and_leaves_extra_dirs_untouch
 
     res = scaffold_project("handcrafted", proj)
 
-    expected = {"content_data", "contents", "practice", "scripts", "tips", ".opensource"}
+    expected = {"content_data", "contents", "practice", "scripts", "tips", ".opensource", ".book-sources"}
     assert set(res.created_dirs) | set(res.existing_dirs) == expected
     top_level_dirs = {p.name for p in proj.iterdir() if p.is_dir()}
     assert top_level_dirs == expected | {"cmake-build-debug"}
     assert (extra_top / "keep.txt").read_text(encoding="utf-8") == "keep\n"
     assert extra_nested.is_dir()
     assert verify_project_scaffold("handcrafted", proj) == (True, ())
-    assert "`.opensource/`" in (proj / "README.md").read_text(encoding="utf-8")
+    readme_text = (proj / "README.md").read_text(encoding="utf-8")
+    assert "`.opensource/`" in readme_text
+    assert "`.book-sources/`" in readme_text
 
 
 def test_ensure_gitignore_entries_edge_cases(tmp_path: Path):
@@ -229,4 +239,69 @@ def test_scaffold_and_verify_respects_doctree_track_manifest(tmp_path: Path) -> 
     assert missing_vanilla == ()
     assert (vanilla / "PROJECT_STRUCTURE.md").is_file()
     assert (vanilla / "scripts" / "run.sh").is_file()
+
+
+def _run_track_script(proj: Path, script: str, args: list[str], *, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(proj / "scripts" / script), *args],
+        cwd=proj,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_scaffolded_track_scripts_execution_no_tmp_leak_and_space_path_idempotency(tmp_path: Path) -> None:
+    """스캐폴딩된 scripts/*.sh 6종의 실제 실행, C++ mktemp 누수 없음 및 공백·유니코드 경로 reset.sh 2회 멱등성을 검증한다."""
+    proj = tmp_path / "track demo"
+    scaffold_project("handcrafted", proj)
+    isolated_tmp = tmp_path / "isolated_tmp"
+    isolated_tmp.mkdir()
+    env = {**os.environ, "TMPDIR": str(isolated_tmp)}
+
+    assert _run_track_script(proj, "help.sh", [], env=env).returncode == 0
+    assert _run_track_script(proj, "locate.sh", ["--tree"], env=env).returncode == 0
+    assert _run_track_script(proj, "locate.sh", ["-n"], env=env).returncode == 0
+    assert _run_track_script(proj, "snippets.sh", ["-n"], env={**env, "PATH": "/usr/bin:/bin"}).returncode == 0
+
+    kata_dir = proj / "practice" / "나의 도서 (2판)" / "01 장" / "01 절"
+    skel_dir = kata_dir / ".skeleton"
+    skel_dir.mkdir(parents=True)
+    (skel_dir / "main.py").write_text('print("clean_py")\n', encoding="utf-8")
+    (skel_dir / "test.py").write_text("assert 1 + 1 == 2\n", encoding="utf-8")
+    (kata_dir / "main.py").write_text('print("dirty")\n', encoding="utf-8")
+    (kata_dir / "test.py").write_text("assert False\n", encoding="utf-8")
+
+    # reset.sh 2회 연속 실행: 공백·유니코드 하위 경로 복원 및 완전 멱등성
+    r1 = _run_track_script(proj, "reset.sh", ["practice"], env=env)
+    assert r1.returncode == 0, r1.stderr
+    assert (kata_dir / "main.py").read_text(encoding="utf-8") == 'print("clean_py")\n'
+    snap1 = (kata_dir / "main.py").read_bytes(), (kata_dir / "test.py").read_bytes()
+    r2 = _run_track_script(proj, "reset.sh", ["practice"], env=env)
+    assert r2.returncode == 0, r2.stderr
+    assert ((kata_dir / "main.py").read_bytes(), (kata_dir / "test.py").read_bytes()) == snap1
+
+    # Python run.sh / test.sh 실행 확인
+    run_py = _run_track_script(proj, "run.sh", [str(kata_dir.relative_to(proj))], env=env)
+    assert run_py.returncode == 0 and "clean_py" in run_py.stdout
+    assert _run_track_script(proj, "test.sh", [str(kata_dir.relative_to(proj))], env=env).returncode == 0
+
+    # C++ run.sh / test.sh 실행 시 성공·실패 모두 TMPDIR 임시 디렉토리 누수 0건
+    if shutil.which("clang++"):
+        cpp_ok = proj / "practice" / "cpp ok"
+        cpp_ok.mkdir(parents=True)
+        (cpp_ok / "main.cpp").write_text('#include <iostream>\nint main(){std::cout<<"ok\\n";return 0;}\n', encoding="utf-8")
+        (cpp_ok / "test.cpp").write_text("int main(){return 0;}\n", encoding="utf-8")
+        assert _run_track_script(proj, "run.sh", [str(cpp_ok.relative_to(proj))], env=env).returncode == 0
+        assert list(isolated_tmp.iterdir()) == []
+        assert _run_track_script(proj, "test.sh", [str(cpp_ok.relative_to(proj))], env=env).returncode == 0
+        assert list(isolated_tmp.iterdir()) == []
+
+        cpp_fail = proj / "practice" / "cpp fail"
+        cpp_fail.mkdir(parents=True)
+        (cpp_fail / "main.cpp").write_text("int main(){return 7;}\n", encoding="utf-8")
+        res_fail = _run_track_script(proj, "run.sh", [str(cpp_fail.relative_to(proj))], env=env)
+        assert res_fail.returncode == 7
+        assert list(isolated_tmp.iterdir()) == []
 

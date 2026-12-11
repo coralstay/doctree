@@ -5,18 +5,19 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-10'
-# updated_date: '2026-12-10'
+# updated_date: '2026-12-11'
 # ---
 # [왜] 사람과 AI 에이전트가 doctree SSOT에 등록된 전체 도서·로컬 코퍼스와 연결된 공식문서·표준·최신 릴리즈 소스를
 #   권수 하드코딩 없이 GitHub 웹이나 CLI(doctree oss find)에서 1초 안에 찾아볼 수 있게 공개 인덱스를 생성한다.
 # [동작] doctree 포인터에서 동적 로드한 정준 분류·서지·코퍼스 항목을 바탕으로 OFFICIAL_DOCS_AND_SOURCES.md와
-#   index.json을 원자적으로 기록하고 키워드 통합 검색(search_reference_hub)을 제공한다.
+#   index.json을 바이트 멱등하게 기록(동일 본문이면 기존 generated_at 유지·무기록)하고 --check 드리프트 검증 및 통합 검색을 제공한다.
 # [확인] tests/reference_hub/test_index_renderer.py, 100% 분기 커버리지 통과.
 # [한계] 로컬 코퍼스 개별 수백 건은 마크다운 가독성(400KB 미만)을 위해 트랙·분류 요약만 싣고 전수 목록은 index.json과 find CLI로 제공한다.
 from __future__ import annotations
 
 import json
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -447,19 +448,78 @@ def build_json_index(
     }
 
 
-def write_reference_indexes(
-    registry_path: Path,
+def _dump_json_index(json_obj: dict[str, Any]) -> str:
+    return json.dumps(json_obj, ensure_ascii=False, indent=2) + "\n"
+
+
+def _read_existing_generated_at(json_path: Path) -> str | None:
+    if not json_path.is_file():
+        return None
+    try:
+        payload = json.loads(json_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    ts = payload.get("generated_at") if isinstance(payload, dict) else None
+    return ts if isinstance(ts, str) and ts else None
+
+
+def _file_matches_text(path: Path, expected: str) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        return path.read_text(encoding="utf-8") == expected
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def _find_drifted_files(
+    md_path: Path,
+    md_text: str,
+    json_path: Path,
+    json_text: str,
+) -> list[str]:
+    drifted: list[str] = []
+    if not _file_matches_text(md_path, md_text):
+        drifted.append(str(md_path))
+    if not _file_matches_text(json_path, json_text):
+        drifted.append(str(json_path))
+    return drifted
+
+
+def _sync_index_files(
+    md_path: Path,
+    json_path: Path,
+    render_pair: Callable[[str], tuple[str, dict[str, Any]]],
     *,
     generated_at: str,
-) -> dict[str, Any]:
-    """doctree 라이브 포인터를 읽어 OFFICIAL_DOCS_AND_SOURCES.md와 index.json을 기록한다."""
-    registry = load_registry(registry_path)
-    workspace_root = registry_path.parent.parent
-    categories, items, snapshot_name = load_doctree_catalog(workspace_root, registry.pointers)
-    bindings, unmapped_cats, unmapped_items = resolve_item_bindings(registry, categories, items)
+    check: bool,
+) -> tuple[dict[str, Any], str, bool, list[str]]:
+    existing_ts = _read_existing_generated_at(json_path)
+    effective_ts = existing_ts or generated_at
+    md_text, json_obj = render_pair(effective_ts)
+    json_text = _dump_json_index(json_obj)
+    drifted = _find_drifted_files(md_path, md_text, json_path, json_text)
+    if check or not drifted:
+        return json_obj, effective_ts, False, drifted
+    if effective_ts != generated_at:
+        effective_ts = generated_at
+        md_text, json_obj = render_pair(effective_ts)
+        json_text = _dump_json_index(json_obj)
+    atomic_write_text(md_path, md_text)
+    atomic_write_text(json_path, json_text)
+    return json_obj, effective_ts, True, drifted
+
+
+def _render_index_pair(
+    registry: ReferenceRegistry,
+    categories: tuple[CategoryNode, ...],
+    bindings: list[ItemBinding],
+    workspace_root: Path,
+    snapshot_name: str,
+    generated_at: str,
+) -> tuple[str, dict[str, Any]]:
     store_root = workspace_root / registry.store_root
     book_store_root = workspace_root / registry.book_store_root
-
     md_text = render_markdown_index(
         registry,
         categories,
@@ -478,30 +538,51 @@ def write_reference_indexes(
         generated_at=generated_at,
         book_store_root=book_store_root,
     )
+    return md_text, json_obj
 
+
+def write_reference_indexes(
+    registry_path: Path,
+    *,
+    generated_at: str,
+    check: bool = False,
+) -> dict[str, Any]:
+    """doctree 라이브 포인터를 읽어 OFFICIAL_DOCS_AND_SOURCES.md와 index.json을 멱등 기록하거나 드리프트를 검사한다."""
+    registry = load_registry(registry_path)
+    workspace_root = registry_path.parent.parent
+    categories, items, snapshot_name = load_doctree_catalog(workspace_root, registry.pointers)
+    bindings, unmapped_cats, unmapped_items = resolve_item_bindings(registry, categories, items)
     out_dir = registry_path.parent
     md_path = out_dir / "OFFICIAL_DOCS_AND_SOURCES.md"
     json_path = out_dir / "index.json"
-    atomic_write_text(md_path, md_text)
-    atomic_write_text(json_path, json.dumps(json_obj, ensure_ascii=False, indent=2) + "\n")
-
+    json_obj, effective_ts, changed, drifted = _sync_index_files(
+        md_path,
+        json_path,
+        lambda ts: _render_index_pair(registry, categories, bindings, workspace_root, snapshot_name, ts),
+        generated_at=generated_at,
+        check=check,
+    )
     broken = [r["slug"] for r in json_obj["sources"] if not r["symlink_ok"]]
-    track_mismatches = find_track_path_mismatches(registry)
+    counts = json_obj["counts"]
     return {
         "md_path": str(md_path),
         "json_path": str(json_path),
         "snapshot_pointer": snapshot_name,
+        "generated_at": effective_ts,
+        "checked": check,
+        "changed": changed,
+        "drifted_files": drifted,
         "total_categories": len(categories),
         "total_items": len(items),
         "mapped_items": len(bindings),
-        "drive_items": json_obj["counts"]["drive_items"],
-        "local_corpus_items": json_obj["counts"]["local_corpus_items"],
+        "drive_items": counts["drive_items"],
+        "local_corpus_items": counts["local_corpus_items"],
         "unmapped_categories": unmapped_cats,
         "unmapped_items": [f"{it.item_id}:{it.title}" for it in unmapped_items],
         "broken_symlinks": broken,
-        "track_mismatches": track_mismatches,
+        "track_mismatches": find_track_path_mismatches(registry),
         "total_sources": len(registry.sources),
-        "external_sources": json_obj["counts"]["external_sources"],
-        "book_local_sources": json_obj["counts"]["book_local_sources"],
+        "external_sources": counts["external_sources"],
+        "book_local_sources": counts["book_local_sources"],
         "total_standards": len(registry.standards),
     }

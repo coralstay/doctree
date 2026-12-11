@@ -5,22 +5,28 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-10'
-# updated_date: '2026-12-10'
+# updated_date: '2026-12-11'
 # ---
 # [왜] 권수 하드코딩 없이 doctree SSOT 포인터(category_tree·content_category_map·local_corpus_map·snapshots)가
-#   동적으로 로드·결합되고 미매핑 정준 ID와 깨진 심볼릭 링크를 정확히 탐지함을 보장한다.
-# [동작] 격리 픽스처(누락 스냅샷·오버레이·로컬 코퍼스 경계 포함)와 실제 freeride/references/registry.yaml을 검증한다.
-# [확인] pytest tests/reference_hub/test_registry_models.py --cov=doctree.reference_hub.registry_models 100% 통과.
+#   동적으로 로드·결합되고 임의 유니코드 입력에서도 결정성·보존 법칙·트랙 경계 정합성을 유지함을 보장한다.
+# [동작] 격리 픽스처, 실제 freeride/references/registry.yaml 검증 및 Hypothesis 유니코드 프로퍼티 테스트를 실행한다.
+# [확인] pytest tests/reference_hub/test_registry_models.py --cov=doctree.reference_hub.registry_models --cov-branch 100% 통과.
 # [한계] 비공개 Drive file_id와 web_view_link는 공개 모델에 노출하지 않는다.
 from __future__ import annotations
 
 import json
+import tempfile
+import unicodedata
 from pathlib import Path
 
 import pytest
 import yaml
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from doctree.reference_hub import (
+    CatalogItem,
+    CategoryNode,
     default_registry_path,
     find_track_path_mismatches,
     inspect_installed_version,
@@ -281,3 +287,90 @@ def test_real_doctree_live_pointers_zero_unmapped() -> None:
         assert ok, f"broken symlink for {src.slug}"
         if src.ingestion_track == "book_local":
             assert installed is not None, f"book_local {src.slug} must be installed in {registry.book_store_root}"
+
+
+_YAML_SAFE_TEXT = st.text(
+    alphabet=st.characters(blacklist_categories=("Cs", "Cc")),
+    min_size=1,
+    max_size=24,
+).filter(lambda s: bool(s.strip()))
+
+
+@pytest.mark.unit
+@settings(max_examples=50, deadline=None)
+@given(
+    slugs=st.lists(
+        st.from_regex(r"[A-Za-z0-9][A-Za-z0-9_-]{0,12}", fullmatch=True),
+        min_size=1,
+        max_size=5,
+        unique=True,
+    ),
+    tracks=st.lists(st.sampled_from(["external_ref", "book_local"]), min_size=5, max_size=5),
+    misaligned=st.lists(st.booleans(), min_size=5, max_size=5),
+    title=_YAML_SAFE_TEXT,
+)
+def test_property_registry_models_unicode_conservation_and_track_partition(
+    slugs: list[str],
+    tracks: list[str],
+    misaligned: list[bool],
+    title: str,
+) -> None:
+    """임의 유니코드 제목·트랙 조합에서 load_registry·resolve_item_bindings·find_track_path_mismatches의 결정성과 보존 법칙을 검증한다."""
+    nfd_title = unicodedata.normalize("NFD", title)
+    sources = []
+    expected_mismatches: list[str] = []
+    for slug, track, bad_path in zip(slugs, tracks, misaligned, strict=False):
+        root_ok = ".book-sources" if track == "book_local" else ".opensource"
+        root_bad = ".opensource" if track == "book_local" else ".book-sources"
+        local_path = f"{root_bad if bad_path else root_ok}/{slug}/current"
+        if bad_path:
+            expected_mismatches.append(f"{slug}:{track}!={local_path}")
+        sources.append(
+            {
+                "slug": slug,
+                "name": nfd_title,
+                "category": "cat",
+                "ingestion_track": track,
+                "release_strategy": "manual_url",
+                "upstream_url": f"https://example.com/{slug}",
+                "local_path": local_path,
+            }
+        )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        reg_path = Path(tmp) / "registry.yaml"
+        reg_path.write_text(
+            yaml.safe_dump(
+                {
+                    "schema_version": 2,
+                    "store_root": ".opensource",
+                    "book_store_root": ".book-sources",
+                    "sources": sources,
+                    "standards": [],
+                    "category_rules": [{"category_id": "cat.mapped", "sources": [slugs[0]], "standards": []}],
+                },
+                allow_unicode=True,
+            ),
+            encoding="utf-8",
+        )
+        reg1 = load_registry(reg_path)
+        reg2 = load_registry(reg_path)
+        assert reg1 == reg2
+        assert all(unicodedata.is_normalized("NFC", s.name) for s in reg1.sources)
+        assert find_track_path_mismatches(reg1) == expected_mismatches
+        ext_cnt = len(reg1.sources_for_track("external_ref"))
+        book_cnt = len(reg1.sources_for_track("book_local"))
+        assert ext_cnt + book_cnt == len(reg1.sources_for_track("all"))
+
+        cats = (
+            CategoryNode("cat.mapped", "cat", "Cat", "Mapped"),
+            CategoryNode("cat.unmapped", "cat", "Cat", "Unmapped"),
+        )
+        items = [
+            CatalogItem("drive:001", "drive_snapshot", "cat.mapped", "Cat", "Mapped", nfd_title, "", ""),
+            CatalogItem("drive:002", "drive_snapshot", "cat.unmapped", "Cat", "Unmapped", nfd_title, "", ""),
+        ]
+        bindings, unmapped_cats, unmapped_items = resolve_item_bindings(reg1, cats, items)
+        assert len(bindings) + len(unmapped_items) == len(items)
+        assert unmapped_cats == ["cat.unmapped"]
+        assert resolve_item_bindings(reg1, cats, items) == (bindings, unmapped_cats, unmapped_items)

@@ -5,8 +5,12 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-11'
 # ---
+# [왜] 프로젝트 유형별(handcrafted·toolchain) 표준 디렉토리·필수 파일·gitignore 규격을 단일 YAML SSOT로 검증·입출력한다.
+# [동작] 중복 키 차단 YAML 로더로 project_layout_profiles.yaml을 검증하고 조회·원자적 수정(get/set/add/remove)을 제공한다.
+# [확인] tests/runtime_env/test_layout_profile_store.py 단위·상태머신·Hypothesis 테스트 통과.
+# [한계] save_layout_profiles는 safe_dump를 사용하므로 YAML 내부 사용자 주석은 저장 시 재정규화된다.
 """프로젝트 레이아웃 프로필(config/project_layout_profiles.yaml) 스키마 검증, 공통 YAML 검증기 및 원자적 입출력 저장소."""
 from __future__ import annotations
 
@@ -78,7 +82,7 @@ REQUIRED_PROFILE_FIELDS: Final[frozenset[str]] = frozenset(LIST_FIELDS)
 OUTPUT_FORMATS: Final[tuple[str, ...]] = ("yaml", "json", "lines")
 
 MANDATORY_PROFILE_DIRECTORIES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({  # ---- 2
-    "handcrafted": ("content_data", "contents", "practice", "scripts", "tips", ".opensource"),
+    "handcrafted": ("content_data", "contents", "practice", "scripts", "tips", ".opensource", ".book-sources"),
 })
 
 

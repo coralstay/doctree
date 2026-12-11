@@ -2,7 +2,7 @@
 schema_version: 1
 
 profiles:
-  # handcrafted 최상위 디렉토리는 아래 6개만 생성한다 (기준 모델: handcrafted-cpp).
+  # handcrafted 최상위 디렉토리는 아래 7개만 생성한다 (기준 모델: handcrafted-cpp).
   # 도서는 contents/<도서명>/ 아래에 위치하며, content_data/·practice/는 같은 <도서명>를 1:1 미러링한다.
   # 분류 트리(category_tree.yaml)는 handcrafted 프로젝트의 디렉토리 구조 기준이 아니다.
   # 이 목록 외의 디렉토리는 사용자의 명시적 지시가 있을 때까지 생성·삭제·이동하지 않는다.
@@ -17,6 +17,7 @@ profiles:
       - "scripts"
       - "tips"
       - ".opensource"
+      - ".book-sources"
     required_files:
       - ".gitignore"
       - "README.md"
