@@ -323,7 +323,7 @@ def test_unhashable_yaml_mapping_key_is_rejected_with_clear_error(tmp_path):
         load_catalog(category_tree_path, content_map_path)
 
 
-def test_classify_records_defensively_copies_input_record_Against_caller_mutation(documents, load_documents):
+def test_classify_records_defensively_copies_input_record_against_caller_mutation(documents, load_documents):
     catalog = load_documents(*documents)
     caller_record = {"id": "drive-known", "name": "Original.pdf", "folder_path": "CS"}
     result = classify_records([caller_record], catalog)

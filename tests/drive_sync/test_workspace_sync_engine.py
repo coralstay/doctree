@@ -5,8 +5,13 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] 드라이브-로컬 3-Way 동기화, 외부 심링크 격리, 스트리밍 BaseException 정리 및 해시 캐시 락 안전성을 검증한다.
+#   참고: 『데이터 중심 어플리케이션 설계』 Ch.7, 『유닛 테스팅 단위 테스트』 Ch.4, CWE-22/CWE-367.
+# [동작] 스캔·비교·pull 다운로드·오류 복구 및 Hypothesis 속성 기반 테스트를 실행한다.
+# [확인] pytest tests/drive_sync/test_workspace_sync_engine.py 통과.
+# [한계] 실제 Google Drive 미디어 스트리밍은 HttpRequest 모킹으로 대체한다.
 """드라이브 ⟷ 로컬 contents/ 고속 스캔·3-Way 비교 및 도서 가져오기(pull) 엔진(workspace_sync_engine.py) 단위·통합 테스트."""
 from __future__ import annotations
 
@@ -35,6 +40,7 @@ from rich.console import Console
 from doctree.doctree_cli import command_dispatcher as cli
 from doctree.drive_sync.workspace_sync_engine import (
     LocalPdfEntry,
+    PullOptions,
     _sanitize_pdf_filename,
     compare_drive_and_local,
     format_sync_report,
@@ -130,7 +136,7 @@ def test_local_contents_cache_load_save_and_error_handling(tmp_path: Path):
     assert not (cache_out.parent / f".{cache_out.name}.tmp").exists()
 
     with (
-        patch.object(Path, "write_bytes", side_effect=OSError("ro fs")),
+        patch("tempfile.mkstemp", side_effect=OSError("ro fs")),
         pytest.raises(SnapshotStorageError, match="로컬 해시 캐시 저장 실패"),
     ):
         save_local_contents_cache(cache_out, loaded)
@@ -189,6 +195,22 @@ def test_scan_workspace_contents_and_3way_comparison_and_report(tmp_path: Path):
     assert "로컬 전용 도서가 없습니다." in empty_report
 
 
+def test_pull_drive_pdf_rejects_unknown_typo_kwargs(tmp_path: Path) -> None:
+    """[PullOptions 형식화 회귀] pull_drive_pdf_to_project는 오타 키워드 인자를 무음 무시하지 않고 TypeError로 거부한다."""
+    drive = MagicMock()
+    records = [{"id": "id-sql", "name": "SQL.pdf", "folder_path": "DB", "sha256": "a" * 64}]
+    with pytest.raises(TypeError):
+        pull_drive_pdf_to_project(
+            drive,
+            records,
+            "id-sql",
+            "databases",
+            workspace_dir=tmp_path,
+            cache_file=tmp_path / "typo_cache.json",  # type: ignore[call-arg]
+            out_name="Typo.pdf",
+        )
+
+
 def test_resolve_drive_record_and_pull_pdf_to_project(tmp_path: Path):
     """resolve_drive_record_for_pull의 모든 매칭·오류 분기와 pull_drive_pdf_to_project 다운로드를 검증한다."""
     ws = tmp_path / "ws"
@@ -239,9 +261,13 @@ def test_resolve_drive_record_and_pull_pdf_to_project(tmp_path: Path):
     with pytest.raises(ClassificationError, match="유효하지 않은 대상 프로젝트"):
         pull_drive_pdf_to_project(drive, records, "id-sql", "   ", workspace_dir=ws)
     with pytest.raises(ClassificationError, match="유효하지 않은 하위 경로"):
-        pull_drive_pdf_to_project(drive, records, "id-sql", "databases", workspace_dir=ws, subdir="../escape")
+        pull_drive_pdf_to_project(
+            drive, records, "id-sql", "databases", workspace_dir=ws, options=PullOptions(subdir="../escape")
+        )
     with pytest.raises(ClassificationError, match="유효하지 않은 출력 파일명"):
-        pull_drive_pdf_to_project(drive, records, "id-sql", "databases", workspace_dir=ws, output_name=".pdf")
+        pull_drive_pdf_to_project(
+            drive, records, "id-sql", "databases", workspace_dir=ws, options=PullOptions(output_name=".pdf")
+        )
 
     # 5) pull 정상 다운로드 (.pdf 확장자 자동 보정 + 계층 경로 + --subdir + 캐시 갱신) 및 cache_path=None 분기
     cache_file = tmp_path / ".local_contents_cache.json"
@@ -251,8 +277,7 @@ def test_resolve_drive_record_and_pull_pdf_to_project(tmp_path: Path):
         "id-sql",
         "databases",
         workspace_dir=ws,
-        output_name="커스텀이름",
-        cache_path=cache_file,
+        options=PullOptions(output_name="커스텀이름", cache_path=cache_file),
     )
     # 하위 경로 미지정 시 도서 파일명과 같은 디렉토리(contents/<도서명>/)에 배치
     assert dest == ws / "databases" / "contents" / "커스텀이름" / "커스텀이름.pdf"
@@ -265,7 +290,7 @@ def test_resolve_drive_record_and_pull_pdf_to_project(tmp_path: Path):
         "id-sql",
         "handcrafted-java/spring/01_toby_spring",
         workspace_dir=ws,
-        subdir="contents/part1",
+        options=PullOptions(subdir="contents/part1"),
     )
     assert (
         dest_inline_track
@@ -280,7 +305,7 @@ def test_resolve_drive_record_and_pull_pdf_to_project(tmp_path: Path):
         "id-nosha",
         "databases",
         workspace_dir=ws,
-        cache_path=None,
+        options=PullOptions(cache_path=None),
     )
     assert dest2 == ws / "databases" / "contents" / "nosha" / "nosha.pdf"
     assert dest2.is_file()
@@ -561,7 +586,7 @@ class WorkspaceSyncStateMachine(RuleBasedStateMachine):
             f"fid-{doc_idx}",
             "proj-a",
             workspace_dir=self.ws_dir,
-            cache_path=self.cache_file,
+            options=PullOptions(cache_path=self.cache_file),
         )
         assert pulled_rec["sha256"] == sha
         assert dest.read_bytes() == pdf_bytes
@@ -588,7 +613,7 @@ class WorkspaceSyncStateMachine(RuleBasedStateMachine):
                 f"fid-{doc_idx}",
                 "proj-a",
                 workspace_dir=self.ws_dir,
-                cache_path=self.cache_file,
+                options=PullOptions(cache_path=self.cache_file),
             )
         assert (dest.read_bytes() if dest.exists() else None) == prior_bytes
 
@@ -672,6 +697,112 @@ def test_streaming_http_request_error_and_bad_hash_cleanup(tmp_path: Path) -> No
     ):
         pull_drive_pdf_to_project(drive, records, "s2", "databases", workspace_dir=ws)
     assert not list((ws / "databases" / "contents").rglob(".*.tmp"))
+
+
+def test_long_filename_streaming_fd_cleanup_and_optional_googleapiclient_import(tmp_path: Path) -> None:
+    """[NAME_MAX + 선택적 Google API 의존성 회귀] 244바이트 파일명 스트리밍, fdopen 실패 시 fd 정리, googleapiclient 부재 임포트를 검증한다."""
+    import os
+    import subprocess
+    import sys
+
+    from doctree.drive_sync.workspace_sync_engine import (
+        _get_media_downloader,
+        _is_google_http_request,
+        _stream_http_request_to_dest,
+    )
+
+    # 1) 244바이트 유효 PDF 파일명 스트리밍 시 ENAMETOOLONG 없이 성공
+    long_name = "a" * 240 + ".pdf"
+    pdf_bytes = b"%PDF-1.7\nlong\n%%EOF\n"
+    dest = tmp_path / "dest" / long_name
+    req = HttpRequest(MagicMock(), lambda _r, c: c, "https://example.invalid/long")
+
+    def _one_chunk(fh: Any, _request: Any, **_kwargs: Any) -> Any:
+        dl = MagicMock()
+        dl.next_chunk.side_effect = lambda **_kw: (fh.write(pdf_bytes), (None, True))[1]
+        return dl
+
+    with patch("doctree.drive_sync.workspace_sync_engine.MediaIoBaseDownload", side_effect=_one_chunk):
+        _stream_http_request_to_dest(req, "id-long", dest, hashlib.sha256(pdf_bytes).hexdigest())
+    assert dest.read_bytes() == pdf_bytes
+
+    # 2) os.fdopen 실패 시 raw fd 누수 없이 os.close 호출 및 임시 파일 정리
+    with (
+        patch("os.fdopen", side_effect=OSError("fdopen failed")),
+        pytest.raises(OSError, match="fdopen failed"),
+    ):
+        _stream_http_request_to_dest(req, "id-fd", tmp_path / "fd_dir" / "x.pdf", "")
+    assert not list((tmp_path / "fd_dir").glob("*.dl_tmp"))
+
+    # 3) googleapiclient 미설치(None) 환경에서도 모듈 임포트·헬퍼 폴백이 안전하게 동작
+    with patch.dict(sys.modules, {"googleapiclient": None, "googleapiclient.http": None}):
+        assert _is_google_http_request(object()) is False
+        with pytest.raises(DriveListError, match="google-api-python-client"):
+            _get_media_downloader()
+
+    src_root = Path(__file__).resolve().parents[2] / "src"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-c",
+            (
+                "import sys; sys.modules['googleapiclient'] = None; "
+                "sys.modules['googleapiclient.http'] = None; "
+                "import doctree.drive_sync.workspace_sync_engine"
+            ),
+        ],
+        env={**os.environ, "PYTHONPATH": str(src_root)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    # 4) 워크스페이스 외부 심링크 거부(:181) 및 googleapiclient 지연 임포트 성공 분기(:555,:560->566)
+    from doctree.drive_sync import workspace_sync_engine as wse
+
+    ws_conf = tmp_path / "confined_ws"
+    ws_conf.mkdir()
+    outside_pdf = tmp_path / "outside.pdf"
+    outside_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    escape_link = ws_conf / "escape.pdf"
+    escape_link.symlink_to(outside_pdf)
+    with pytest.raises(ClassificationError, match="워크스페이스 외부 심볼릭 링크"):
+        wse._resolve_confined_relative_path(ws_conf.resolve(), escape_link)  # noqa: SLF001
+
+    with patch.object(wse, "MediaIoBaseDownload", None), patch.object(wse, "HttpRequest", None):
+        assert wse._get_media_downloader() is not None  # noqa: SLF001
+        assert wse._is_google_http_request(object()) is False  # noqa: SLF001
+    with patch.object(wse, "HttpRequest", object):
+        assert wse._is_google_http_request(object()) is True  # noqa: SLF001
+
+
+def test_r5_pull_drive_pdf_blocks_symlink_contents_and_dest_escape(tmp_path: Path) -> None:
+    """[Round 5 보안 회귀] pull_drive_pdf_to_project는 심링크 contents/ 또는 대상 경로를 통한 워크스페이스 외부 쓰기를 차단한다."""
+    ws = tmp_path / "ws"
+    (ws / "myproj").mkdir(parents=True)
+    outside_pull = tmp_path / "outside_pull"
+    outside_pull.mkdir()
+    (ws / "myproj" / "contents").symlink_to(outside_pull)
+
+    pdf_bytes = b"%PDF-1.7\n%%EOF\n"
+    drive = MagicMock()
+    drive.service = MagicMock()
+    drive.service.files.return_value.get_media.return_value.execute.return_value = pdf_bytes
+    records = [
+        {
+            "id": "id-esc",
+            "name": "Escaped.pdf",
+            "folder_path": "Books",
+            "sha256": hashlib.sha256(pdf_bytes).hexdigest(),
+        }
+    ]
+    with pytest.raises(ClassificationError, match="심볼릭 링크 대상 경로"):
+        pull_drive_pdf_to_project(drive, records, "id-esc", "myproj", workspace_dir=ws)
+    assert list(outside_pull.iterdir()) == []
+
+
 
 
 

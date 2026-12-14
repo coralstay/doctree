@@ -1,0 +1,13 @@
+# {project_name} 디렉토리 및 아키텍처 규격 (`{profile}`)
+
+본 프로젝트는 `doctree scaffold {profile}` 명령으로 표준 구조가 강제·검증됩니다.
+
+1. `content_data/`: `contents/<도서명>/`를 1:1로 미러링한 페이지별 텍스트 IR(`*-Npage.txt`, `*.txt`) + 크롭 이미지(`.png`) + Graphviz DOT 벡터 도식(`.svg`) + `index.json`
+2. `contents/`: 원본 도서 PDF (`doctree pull` 대상) 및 단계별 전처리 정본(`page_NNNN.ocr.txt` -> `page_NNNN.vlm.txt` -> `page_NNNN.md`)
+3. `practice/`: `practice/<도서명>/<장>/<절>/` 계층 아래 읽기 전용 가이드(`README.md`, `PITFALLS.md`, `assets/`, `.skeleton/`)와 학습자가 직접 타이핑하며 검증하는 실습 파일(`main.*`, `test.*`)로 분리된 4대 표준 실습 패키지
+4. `scripts/`: 실습 실행·테스트·초기화·역추적·스니펫 도구
+5. `tips/`: 퍼블리시 전 스니펫 검증 레지스트리(`snippets_registry.json`), 마크다운 대시보드(`snippets.md`), 승인된 포스트 초안(`posts/`)
+6. `.opensource/`: 실습에 참고·연동하는 외부 오픈소스 저장소
+7. `.book-sources/`: 도서 부록·예제 코드 저장소 심볼릭 링크 (판본 고정)
+
+위 7개 외의 디렉토리는 스캐폴딩이 생성·삭제·이동하지 않습니다.

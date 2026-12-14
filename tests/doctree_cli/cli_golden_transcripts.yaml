@@ -42,6 +42,7 @@ transcripts:
     exit_code: 1
     expected_stdout_contains:
       - "🔑 Google Drive OAuth 2.0 인증"
+    expected_stderr_contains:
       - "❌ 구글 드라이브 인증에 실패했거나 credentials.json / token.json이 없습니다."
 
   status_without_credentials:
@@ -49,6 +50,7 @@ transcripts:
     exit_code: 1
     expected_stdout_contains:
       - "📊 Google Drive 계정 상태"
+    expected_stderr_contains:
       - "❌ 구글 드라이브 인증에 실패했거나 credentials.json / token.json이 없습니다."
 
   classify_strict_clean:
@@ -73,7 +75,8 @@ transcripts:
   classify_strict_unclassified_rejected:
     command: ["classify", "--strict", "--snapshot", "{unclassified_snapshot}"]
     exit_code: 1
-    expected_stdout_contains:
+    expected_stdout_contains: []
+    expected_stderr_contains:
       - "분류 검증 실패: 미분류 콘텐츠 1권: 'unregistered-999'"
 
   audit_strict_clean:
@@ -93,7 +96,8 @@ transcripts:
   update_without_credentials_preserves_snapshot:
     command: ["update"]
     exit_code: 1
-    expected_stdout_contains:
+    expected_stdout_contains: []
+    expected_stderr_contains:
       - "구글 드라이브 인증에 실패했거나 credentials.json / token.json이 없습니다."
       - "기존 스냅샷은 그대로 두었습니다."
 

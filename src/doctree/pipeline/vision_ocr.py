@@ -5,13 +5,28 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-22'
-# updated_date: '2026-11-22'
+# updated_date: '2026-12-14'
 # ---
+# [왜] Apple Vision OCR 바이너리 빌드 시 동시 실행에 의한 바이너리 파손(부분 쓰기)을
+#   PID+난수 임시 산출물 컴파일 후 os.replace 원자 교체로 차단하고, XDG_CACHE_HOME 규격과 손상 toc.json 방어를 강화한다.
+#   참고: 『굳코드 배드코드』 Ch.4(Fail Loudly & 입력 경계 검증)·Ch.8, 『읽기 쉬운 코드』 명명, 『Code Complete 2』 예외 방어,
+#   XDG Base Directory Specification (https://specifications.freedesktop.org/basedir-spec/latest/),
+#   CLIG.dev (https://clig.dev/), POSIX rename(2), OWASP ASVS v5.0 V5.3.2 (https://github.com/OWASP/ASVS),
+#   CWE-22 (https://cwe.mitre.org/data/definitions/22.html),
+#   CWE-59 (https://cwe.mitre.org/data/definitions/59.html),
+#   CWE-1333 (https://cwe.mitre.org/data/definitions/1333.html).
+# [동작] 입력: 프로젝트 디렉터리·도서 질의·옵션 → 처리: 원자적 swiftc 컴파일, OCR 실행·텍스트 정제·
+#   우선순위 페이지 해석·검색·마크다운 내보내기 → 출력: OcrRunResult/OcrBookStatus/OcrSearchHit/Path.
+# [확인] pytest tests/pipeline/test_vision_ocr.py (원자적 빌드 교체·우선순위 해석·검색·내보내기).
+# [한계] 실제 Apple Vision OCR 실행은 macOS swiftc 및 Vision 프레임워크가 설치된 환경에서만 가능하다.
 """Stage 1 Apple Vision 광학 OCR 빌드·실행·텍스트 정제·검색·내보내기 공용 엔진 (`doctree ocr`)."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import secrets
 import shutil
 import subprocess
 from collections.abc import Iterable, Sequence
@@ -19,8 +34,10 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Final
 
+from doctree.runtime_env.atomic_io import atomic_write_text
 from doctree.runtime_env.boundary_errors import ClassificationError, SnapshotStorageError
-from doctree.runtime_env.workspace_settings import PathLike, atomic_write_text, normalize_nfc
+from doctree.runtime_env.workspace_settings import PathLike, normalize_nfc
+from doctree.runtime_env.yaml_schema import validate_safe_relative_path
 
 __all__ = [
     "DEFAULT_OCR_SCALE",
@@ -34,6 +51,7 @@ __all__ = [
     "OcrSearchOptions",
     "build_ocr_binary",
     "clean_ocr_text",
+    "default_ocr_cache_dir",
     "export_ocr_markdown",
     "format_ocr_status_report",
     "get_ocr_status",
@@ -52,11 +70,11 @@ DEFAULT_OCR_SCALE: Final[float] = 2.5
 
 WATERMARK_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:"
-    r"^\s*===\s*PAGE\s+\d+[^\n]*===\s*$"
-    r"|^\s*(?:1080|691|Bcel|Ecod|Eee|rel|KYOB[O0G6L!]*|62년)\s*$"
-    r"|[ \t]{3,}(?:1080|691|6221|83731)\s*$"
-    r"|(?:[8mI(cCkK]?\s*Y\s*[O0Qo]\s*[B8R]\s*[O06GcdebL!o0]*|cvoBo\w*|KYOD\w*|KiroBo|KroBo|K1080|1080\s*년\s*E|[cCeE][B8E][oO0][cCeEkl0drA]+|\bEook\b|역\.\s*300\w*|일보한\d*기)(?:[\s:&._,-]*[eEcC]?[B8b]?[oO0]{0,2}[kKaldtn0-9]*)?"
-    r"|[*:)(\s]*\b(?:62210583731|[013568]?2210[356]\d*|6221\d{1,7}|\d*05[68]37\d*|\d*58373[17]|83731|13731|22731)\b:?"
+    r"^[ \t]*===[ \t]*PAGE[ \t]+\d+[^\n]*===[ \t]*$"
+    r"|^[ \t]*(?:1080|691|Bcel|Ecod|Eee|rel|KYOB[O0G6L!]{0,6}|62년)[ \t]*$"
+    r"|(?<![ \t])[ \t]{3,}(?:1080|691|6221|83731)[ \t]*$"
+    r"|(?:[8mI(cCkK]?[ \t]{0,2}Y[ \t]{0,2}[O0Qo][ \t]{0,2}[B8R][ \t]{0,2}[O06GcdebL!o0]{0,6}|cvoBo\w{0,16}|KYOD\w{0,16}|KiroBo|KroBo|K1080|1080[ \t]{0,2}년[ \t]{0,2}E|[cCeE][B8E][oO0][cCeEkl0drA]{1,12}|\bEook\b|역\.[ \t]{0,2}300\w{0,12}|일보한\d{0,6}기)(?:[ \t:&._,-]{0,4}[eEcC]?[B8b]?[oO0]{0,2}[kKaldtn0-9]{0,8})?"
+    r"|(?:[*:)(\t ]{0,4})\b(?:62210583731|[013568]?2210[356]\d{0,8}|6221\d{1,7}|\d{0,8}05[68]37\d{0,8}|\d{0,8}58373[17]|83731|13731|22731)\b:?"
     r"|\b(?:(?:20\d{2}|16|26)[.,]\d{2}[.,]\d{1,2}|(?:16|26)[.,]0912|2609[.,]\d{2}|26[.,]09|09[.,]1[12]|3,\.20|2077-92-12)\b[)/]?"
     r")",
     re.MULTILINE,
@@ -148,9 +166,9 @@ class OcrSearchHit:
     context_lines: tuple[str, ...]
 
 
-def is_running_header_or_footer(line: str, idx: int, total_lines: int) -> bool:
+def is_running_header_or_footer(line: str, line_index: int, total_lines: int) -> bool:
     """페이지 첫 2줄 또는 마지막 2줄의 쪽번호·러닝 헤더/푸터 여부를 판별한다."""
-    if 1 < idx < total_lines - 2:
+    if 1 < line_index < total_lines - 2:
         return False
     stripped = line.strip()
     if not stripped or len(stripped) > 65:
@@ -228,12 +246,12 @@ def _apply_page_tier(
         match = pattern.match(path.name)
         if not match or path.stat().st_size <= 0:
             continue
-        pno = int(match.group(1))
+        page_number = int(match.group(1))
         if clear_quarantine:
-            quarantined.discard(pno)
-            files_by_page[pno] = path
-        elif pno not in quarantined:
-            files_by_page[pno] = path
+            quarantined.discard(page_number)
+            files_by_page[page_number] = path
+        elif page_number not in quarantined:
+            files_by_page[page_number] = path
 
 
 def resolve_page_files(ocr_dir: Path) -> list[tuple[int, Path]]:
@@ -249,16 +267,27 @@ def resolve_page_files(ocr_dir: Path) -> list[tuple[int, Path]]:
     return sorted(files_by_page.items())
 
 
+def _assert_confined_non_symlink(candidate: Path, root_resolved: Path, label: str) -> None:
+    if candidate.is_symlink():
+        raise ClassificationError(f"심볼릭 링크 경로는 허용되지 않습니다 ({label}): {candidate}")
+    if not candidate.resolve().is_relative_to(root_resolved):
+        raise ClassificationError(f"경로가 허용 루트를 벗어납니다 ({label}): {candidate}")
+
+
 def ocr_output_dir(contents_dir: Path, book_rel: str, pdf_path: Path) -> Path:
-    """도서의 `.ocr/<PDF명>/` 산출물 디렉터리 경로를 계산한다."""
-    rel_parts = PurePosixPath(normalize_nfc(book_rel)).parts
-    return contents_dir.joinpath(*rel_parts, ".ocr", normalize_nfc(pdf_path.stem))
+    """도서의 `.ocr/<PDF명>/` 산출물 디렉터리 경로를 경계 검증 후 계산한다."""
+    safe_book_rel = validate_safe_relative_path(book_rel, "book_rel")
+    contents_resolved = contents_dir.resolve()
+    rel_parts = PurePosixPath(safe_book_rel).parts
+    computed_dir = contents_dir.joinpath(*rel_parts, ".ocr", normalize_nfc(pdf_path.stem))
+    _assert_confined_non_symlink(computed_dir, contents_resolved, "ocr_dir")
+    return computed_dir
 
 
 def _require_contents_dir(project_dir: PathLike) -> Path:
     root = Path(project_dir).resolve()
     contents_dir = root / "contents"
-    if not contents_dir.is_dir():
+    if contents_dir.is_symlink() or not contents_dir.is_dir():
         raise ClassificationError(f"contents/ 디렉터리를 찾을 수 없습니다: {contents_dir}")
     return contents_dir
 
@@ -266,6 +295,8 @@ def _require_contents_dir(project_dir: PathLike) -> Path:
 def _iter_book_pdfs(contents_dir: Path) -> list[tuple[str, Path]]:
     discovered: list[tuple[str, Path]] = []
     for pdf_path in sorted(contents_dir.rglob("*.pdf"), key=lambda p: normalize_nfc(p.as_posix())):
+        if pdf_path.is_symlink():
+            continue
         posix = normalize_nfc(pdf_path.as_posix())
         if "/sample/" in posix or "/.ocr/" in posix:
             continue
@@ -279,26 +310,34 @@ def _iter_book_pdfs(contents_dir: Path) -> list[tuple[str, Path]]:
 
 
 def _normalize_book_query(book_query: str) -> str:
-    cleaned = normalize_nfc(book_query).strip().strip("/")
+    raw = normalize_nfc(book_query).strip()
+    if not raw:
+        raise ClassificationError("도서 검색어가 비어 있습니다.")
+    if Path(raw).is_absolute():
+        raise ClassificationError(f"절대 경로 도서 검색어는 허용되지 않습니다: {book_query!r}")
+    cleaned = raw.rstrip("/")
     for prefix in ("contents/", "content_data/", "practice/"):
         cleaned = cleaned.removeprefix(prefix)
-    return cleaned
+    return validate_safe_relative_path(cleaned, "book_query")
 
 
 def resolve_book_pdf(contents_dir: Path, book_query: str) -> tuple[str, Path]:
-    """도서명 또는 부분 검색어를 받아 `(book_rel, pdf_path)`를 찾는다."""
+    """도서명 또는 부분 검색어를 받아 `(book_rel, pdf_path)`를 contents/ 내부 경계 검증 후 찾는다."""
+    if contents_dir.is_symlink():
+        raise ClassificationError(f"심볼릭 링크 contents/ 디렉터리는 허용되지 않습니다: {contents_dir}")
+    contents_resolved = contents_dir.resolve()
     query = _normalize_book_query(book_query)
-    if not query:
-        raise ClassificationError("도서 검색어가 비어 있습니다.")
 
     exact_dir = contents_dir / query
-    if exact_dir.is_dir():
-        pdfs = sorted(exact_dir.glob("*.pdf"))
+    if exact_dir.is_symlink() or exact_dir.is_dir():
+        _assert_confined_non_symlink(exact_dir, contents_resolved, "exact_dir")
+        pdfs = sorted(pdf for pdf in exact_dir.glob("*.pdf") if not pdf.is_symlink())
         if pdfs:
             return query, pdfs[0]
 
     flat_pdf = contents_dir / f"{query}.pdf"
-    if flat_pdf.is_file():
+    if flat_pdf.is_symlink() or flat_pdf.is_file():
+        _assert_confined_non_symlink(flat_pdf, contents_resolved, "flat_pdf")
         return query, flat_pdf
 
     lowered = query.lower()
@@ -310,8 +349,31 @@ def resolve_book_pdf(contents_dir: Path, book_query: str) -> tuple[str, Path]:
 
 
 def default_ocr_cache_dir() -> Path:
-    """컴파일된 `ocr_pdf` 바이너리의 기본 사용자 캐시 디렉터리를 반환한다."""
+    """컴파일된 `ocr_pdf` 바이너리의 기본 사용자 캐시 디렉터리를 반환한다 (XDG_CACHE_HOME 준수)."""
+    xdg_cache_home = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg_cache_home and Path(xdg_cache_home).is_absolute():
+        return Path(xdg_cache_home) / "doctree"
     return Path.home() / ".cache" / "doctree"
+
+
+def _ocr_binary_is_fresh(binary: Path, stamp: Path, source_digest: str) -> bool:
+    return binary.is_file() and stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == source_digest
+
+
+def _compile_ocr_binary(swiftc: str, source: Path, binary: Path, stamp: Path, source_digest: str) -> Path:
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    temp_binary = binary.parent / f".ocr_pdf.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+    try:
+        completed = subprocess.run([swiftc, "-O", str(source), "-o", str(temp_binary)], capture_output=True, text=True)
+        if completed.returncode != 0:
+            temp_binary.unlink(missing_ok=True)
+            raise SnapshotStorageError(f"ocr_pdf.swift 빌드 실패: {completed.stderr.strip()}")
+        temp_binary.replace(binary)
+        atomic_write_text(stamp, source_digest + "\n")
+    except BaseException:
+        temp_binary.unlink(missing_ok=True)
+        raise
+    return binary
 
 
 def build_ocr_binary(
@@ -319,40 +381,37 @@ def build_ocr_binary(
     *,
     swift_source: PathLike | None = None,
 ) -> Path:
-    """번들된 `ocr_pdf.swift`를 필요할 때만 `swiftc -O`로 컴파일하고 바이너리 경로를 반환한다."""
+    """번들된 `ocr_pdf.swift`의 SHA-256을 대조해 변경 시에만 `swiftc -O`로 컴파일하고 경로를 반환한다."""
     source = Path(swift_source) if swift_source is not None else Path(__file__).with_name(OCR_SWIFT_FILENAME)
     if not source.is_file():
         raise SnapshotStorageError(f"OCR Swift 소스를 찾을 수 없습니다: {source}")
 
     target_dir = Path(cache_dir) if cache_dir is not None else default_ocr_cache_dir()
     binary = target_dir / "ocr_pdf"
-    if binary.is_file() and binary.stat().st_mtime >= source.stat().st_mtime:
+    stamp = target_dir / "ocr_pdf.sha256"
+    source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    if _ocr_binary_is_fresh(binary, stamp, source_digest):
         return binary
 
     swiftc = shutil.which("swiftc")
     if swiftc is None:
         raise SnapshotStorageError("swiftc를 찾을 수 없습니다 (macOS Xcode Command Line Tools 필요).")
-
-    target_dir.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run([swiftc, "-O", str(source), "-o", str(binary)], capture_output=True, text=True)
-    if proc.returncode != 0:
-        raise SnapshotStorageError(f"ocr_pdf.swift 빌드 실패: {proc.stderr.strip()}")
-    return binary
+    return _compile_ocr_binary(swiftc, source, binary, stamp, source_digest)
 
 
 def _build_ocr_cli_args(pdf_path: Path, out_dir: Path, binary: Path, opts: OcrRunOptions) -> list[str]:
-    cmd = [str(binary), str(pdf_path), str(out_dir), "--mode", opts.mode]
+    command = [str(binary), str(pdf_path), str(out_dir), "--mode", opts.mode]
     if opts.start is not None:
-        cmd.extend(["--start", str(opts.start)])
+        command.extend(["--start", str(opts.start)])
     if opts.end is not None:
-        cmd.extend(["--end", str(opts.end)])
+        command.extend(["--end", str(opts.end)])
     if opts.force:
-        cmd.append("--force")
+        command.append("--force")
     if opts.scale != DEFAULT_OCR_SCALE:
-        cmd.extend(["--scale", str(opts.scale)])
+        command.extend(["--scale", str(opts.scale)])
     if opts.workers is not None:
-        cmd.extend(["--workers", str(opts.workers)])
-    return cmd
+        command.extend(["--workers", str(opts.workers)])
+    return command
 
 
 def run_vision_ocr(
@@ -369,11 +428,11 @@ def run_vision_ocr(
     binary = Path(binary_path) if binary_path is not None else build_ocr_binary(cache_dir)
     out_dir = ocr_output_dir(contents_dir, book_rel, pdf_path)
     opts = options or OcrRunOptions()
-    cmd_args = _build_ocr_cli_args(pdf_path, out_dir, binary, opts)
-    proc = subprocess.run(cmd_args)
-    if proc.returncode != 0:
-        raise SnapshotStorageError(f"OCR 실행 실패 (exit {proc.returncode}): {pdf_path.name}")
-    return OcrRunResult(book_rel=book_rel, pdf_path=pdf_path, ocr_dir=out_dir, returncode=proc.returncode)
+    command_args = _build_ocr_cli_args(pdf_path, out_dir, binary, opts)
+    completed = subprocess.run(command_args)
+    if completed.returncode != 0:
+        raise SnapshotStorageError(f"OCR 실행 실패 (exit {completed.returncode}): {pdf_path.name}")
+    return OcrRunResult(book_rel=book_rel, pdf_path=pdf_path, ocr_dir=out_dir, returncode=completed.returncode)
 
 
 def _count_matching_nonempty(files: Sequence[Path], pattern: re.Pattern[str]) -> int:
@@ -395,7 +454,7 @@ def _summarize_book_ocr(contents_dir: Path, book_rel: str, pdf_path: Path) -> Oc
     else:
         verified_vlm, verified_md, quarantined, has_toc = 0, 0, 0, False
 
-    total_pages = max((pno for pno, _ in resolved), default=pages_done)
+    total_pages = max((page_number for page_number, _ in resolved), default=pages_done)
     return OcrBookStatus(
         book_rel=book_rel,
         pdf_path=pdf_path,
@@ -429,16 +488,16 @@ def _scan_page_for_hits(
     hits: list[OcrSearchHit],
 ) -> bool:
     raw_lines = page_file.read_text(encoding="utf-8", errors="replace").splitlines()
-    for idx, line in enumerate(raw_lines, 1):
+    for line_number, line in enumerate(raw_lines, 1):
         haystack = line if opts.case_sensitive else line.lower()
         if query not in haystack:
             continue
-        start = max(0, idx - 1 - opts.context)
-        end = min(len(raw_lines), idx + opts.context)
+        start = max(0, line_number - 1 - opts.context)
+        end = min(len(raw_lines), line_number + opts.context)
         hits.append(
             OcrSearchHit(
                 page=page_num,
-                line=idx,
+                line=line_number,
                 matched_text=line.strip(),
                 context_lines=tuple(raw_lines[start:end]),
             )
@@ -478,8 +537,12 @@ def _format_toc_section(toc_file: Path) -> str:
         toc_data: Any = json.loads(toc_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return ""
+    if not isinstance(toc_data, list):
+        return ""
     lines = ["## 목차 (Table of Contents)\n\n"]
     for item in toc_data:
+        if not isinstance(item, dict) or "title" not in item or "page" not in item:
+            continue
         indent = "  " * max(0, int(item.get("level", 1)) - 1)
         lines.append(f"{indent}- [{item['title']}](#page-{item['page']}) (p. {item['page']})\n")
     lines.append("\n---\n\n")

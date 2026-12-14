@@ -5,14 +5,19 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] content_taxonomy 패키지의 모든 공개 하위 모듈 심볼을 PEP 562 지연 로딩 파사드로 일관되게 노출한다.
+#   참고: 『오브젝트』 Ch.6(퍼블릭 인터페이스 일관성), PEP 562(https://peps.python.org/pep-0562/).
+# [동작] 입력: 패키지 속성명 → 처리: _EXPORTS 매핑을 통해 대상 하위 모듈만 지연 import → 출력: 공개 심볼 객체.
+# [확인] tests/runtime_env/test_workspace_settings.py 파사드 완전성·지연 로딩 테스트 통과.
+# [한계] 하위 모듈의 비공개(`_`) 심볼은 파사드에서 노출하지 않는다.
 """content_taxonomy 도메인: 고정 분류 트리 검증, 중복·파일명 린터 및 실습 Kata 빌더."""
 from __future__ import annotations
 
 from types import MappingProxyType
 
-from doctree.runtime_env.workspace_settings import resolve_lazy_attribute
+from doctree.runtime_env.lazy_loader import resolve_lazy_attribute
 
 _EXPORTS = MappingProxyType({  # ---- 1
     "Category": "category_classifier",
@@ -26,7 +31,11 @@ _EXPORTS = MappingProxyType({  # ---- 1
     "load_catalog": "category_classifier",
     "CheckWarning": "duplicate_and_naming_linter",
     "WarningKind": "duplicate_and_naming_linter",
+    "find_exact_duplicates": "duplicate_and_naming_linter",
+    "find_filename_issues": "duplicate_and_naming_linter",
+    "find_same_title_different_content": "duplicate_and_naming_linter",
     "run_checks": "duplicate_and_naming_linter",
+    "title_key": "duplicate_and_naming_linter",
     "PracticeBuildResult": "practice_kata_builder",
     "SUPPORTED_LANG_MAP": "practice_kata_builder",
     "backfill_practice_pitfalls": "practice_kata_builder",
@@ -63,5 +72,5 @@ def __dir__() -> list[str]:
 # ======== 노트 ========
 # 1 지연 로딩 수출표
 #   설명: 공개 이름 -> 하위 모듈 표. 이름에 처음 접근할 때 해당 모듈만 로드한다.
-#   관련: src/doctree/runtime_env/workspace_settings.py (resolve_lazy_attribute)
+#   관련: src/doctree/runtime_env/lazy_loader.py (resolve_lazy_attribute)
 #   개념: PEP 562

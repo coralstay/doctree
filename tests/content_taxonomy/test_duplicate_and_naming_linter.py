@@ -116,8 +116,15 @@ class TestFilenameChecks(unittest.TestCase):
         self.assertEqual(self._kinds("클린코드.pdf"), [])
 
     def test_copy_of_prefix(self):
-        """'Copy of '로 시작하는 이름은 접두어 경고."""
+        """'Copy of ' 접두어는 대소문자·선행 공백·중첩에 관계없이 title_key와 일치하게 경고한다."""
         self.assertEqual(self._kinds("Copy of 클린코드.pdf"), ["copy_of_prefix"])
+        self.assertEqual(self._kinds("copy of Clean Code.pdf"), ["copy_of_prefix"])
+        self.assertEqual(self._kinds("COPY OF Clean Code.pdf"), ["copy_of_prefix"])
+        self.assertEqual(
+            self._kinds(" Copy of Clean Code.pdf"),
+            ["copy_of_prefix", "surrounding_whitespace"],
+        )
+        self.assertEqual(self._kinds("Copy of copy of Clean Code.pdf"), ["copy_of_prefix"])
         self.assertEqual(self._kinds("Copyof 클린코드.pdf"), [])
 
     def test_surrounding_whitespace(self):

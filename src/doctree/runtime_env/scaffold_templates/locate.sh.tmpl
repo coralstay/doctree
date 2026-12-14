@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# ---
+# title: locate
+# description: 실습 과제(practice/) 및 원문 페이지(content_data/) 결정론적 역추적 네비게이터
+# authors: [coralstay]
+# license: AGPL-3.0-only
+# status: draft
+# created_date: '2026-12-10'
+# updated_date: '2026-12-12'
+# ---
+# [왜] 트랙 내부 실습(practice/)과 원문 IR(content_data/)을 POSIX §12.2 옵션 규약(미지 플래그 거부 및 -- 리터럴 분리),
+#   CDPATH 환경 주입(CWE-426)·find 연산자 주입(CWE-88)·GREP_OPTIONS 오염·NO_COLOR ANSI 누출·바이너리·FIFO·개행 쿼리 및
+#   대소문자 무관 격리 백업(*.bak) 노출에 안전하고 결정론적으로 역추적하려고 만들었다.
+#   참고: 『읽기 쉬운 코드』 Ch.2·10, 『Code Complete 2』 Ch.7·8·11, 『Efficient Linux at the Command Line』,
+#   『리팩터링 2판』 Ch.6·9, 『실용주의 프로그래머』 Ch.4,
+#   POSIX.1-2024 Ch.12.2 / find(1) (https://pubs.opengroup.org/onlinepubs/9799919799/),
+#   MITRE CWE-88/CWE-426, OWASP ASVS v5.0 V1.2.5/V5.3.2, NIST SP 800-218 SSDF PS.1/PW.8,
+#   Google Shell Style Guide (https://google.github.io/styleguide/shellguide.html),
+#   clig.dev (https://clig.dev/), no-color.org (https://no-color.org/).
+# [동작] 입력: --tree(기본값), -h/--help, -V/--version, -- <리터럴>, 또는 고정 문자열 키워드 →
+#   처리: 시작 시 CDPATH 해제 → 미지 -* 플래그·단독 --·초과 인자·개행 쿼리를 종료 코드 2로 거부 후
+#   find 연산자(-/!/(/)/,) 정규화한 FREERIDE_TRACK_ROOT/현재 경로의 practice/·content_data/ 대상
+#   대소문자 무관 *.bak 제외 NUL 정렬 트리 또는 unset GREP_OPTIONS + LC_ALL=C grep -rnFI -D skip --exclude='*.[bB][aA][kK]' --color=never 조회 →
+#   출력: 결정론적 정렬 목록(종료 코드 0), 사용법/옵션 오류 시 stderr 진단(종료 코드 2).
+# [확인] doctree test_project_scaffolder(CWE-88/426·대소문자 무관 *.bak·GREP_OPTIONS/NO_COLOR·FIFO·bash/zsh 차분·shellcheck) 통과 (2026-12-12).
+# [한계] 정규식 검색은 수행하지 않으며 기본 동작은 현재 작업 디렉터리(또는 FREERIDE_TRACK_ROOT) 하위 practice/·content_data/만 탐색한다.
+set -euo pipefail
+unset CDPATH
+
+readonly SCRIPT_NAME="$0"
+readonly SCRIPT_VERSION="locate.sh 2.0.0"
+
+print_usage() {
+  cat << EOF
+사용법: $SCRIPT_NAME [--tree | <키워드> | -- <리터럴_키워드>]
+옵션:
+  --tree          practice/ 및 content_data/ 디렉터리 트리(깊이 4) 출력 (기본값)
+  -- <키워드>     옵션 파싱 종료 후 리터럴 문자열 검색 (예: -- --tree, -- -h)
+  -h, --help      이 도움말을 출력하고 종료
+  -V, --version   스크립트 버전을 출력하고 종료
+환경변수:
+  FREERIDE_TRACK_ROOT  탐색 기준 트랙 디렉터리 (미지정 시 현재 디렉터리)
+  NO_COLOR             비공백 설정 시 ANSI 색상 비활성화 (본 스크립트는 항상 무색상)
+EOF
+}
+
+{{COMMON_SEARCH_RUNNER}}
+
+reject_extra_option_args() {
+  local option_name="$1"
+  printf '오류: %s 옵션은 추가 인자를 받지 않습니다.\n' "$option_name" >&2
+  print_usage >&2
+  exit 2
+}
+
+parse_locate_arguments() {
+  if [ "$#" -eq 0 ]; then
+    search_mode="tree"
+    return 0
+  fi
+
+  case "$1" in
+    -h|--help)
+      [ "$#" -ne 1 ] && reject_extra_option_args "$1"
+      print_usage
+      exit 0
+      ;;
+    -V|--version)
+      [ "$#" -ne 1 ] && reject_extra_option_args "$1"
+      printf '%s\n' "$SCRIPT_VERSION"
+      exit 0
+      ;;
+    --tree)
+      [ "$#" -ne 1 ] && reject_extra_option_args "$1"
+      search_mode="tree"
+      ;;
+    --)
+      if [ "$#" -ne 2 ] || [ -z "${2:-}" ]; then
+        printf '오류: -- 옵션 뒤에는 비어 있지 않은 리터럴 검색어 1개가 필요합니다.\n' >&2
+        print_usage >&2
+        exit 2
+      fi
+      search_mode="query"  # ---- 1
+      search_query="$2"
+      ;;
+    -*)
+      printf '오류: 알 수 없는 옵션입니다: %s\n' "$1" >&2
+      print_usage >&2
+      exit 2
+      ;;
+    "")
+      if [ "$#" -ne 1 ]; then
+        printf '오류: 인자가 올바르지 않습니다.\n' >&2
+        print_usage >&2
+        exit 2
+      fi
+      search_mode="tree"
+      ;;
+    *)
+      if [ "$#" -ne 1 ]; then
+        printf '오류: 인자가 올바르지 않습니다.\n' >&2
+        print_usage >&2
+        exit 2
+      fi
+      search_mode="query"
+      search_query="$1"
+      ;;
+  esac
+}
+
+main() {
+  local search_mode="tree"
+  local search_query=""
+  local -a search_roots=()
+
+  parse_locate_arguments "$@"
+
+  if [ "$search_mode" = "query" ]; then
+    validate_no_newline_query "$search_query"  # ---- 2
+  fi
+
+  collect_search_roots "content_data"
+
+  if [ "${#search_roots[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  if [ "$search_mode" = "tree" ]; then
+    local tree_exit_code=0
+    find "${search_roots[@]}" -maxdepth 4 \( -iname '*.bak' -prune \) -o -print0 | LC_ALL=C sort -z | tr '\0' '\n' || tree_exit_code=$?  # ---- 3
+    return "$tree_exit_code"
+  fi
+
+  run_safe_fixed_grep "$search_query"  # ---- 4
+}
+
+main "$@"
+
+# ======== 노트 ========
+# 1 POSIX 옵션 종료자 및 미지 플래그 거부
+#   설명: -- 이전의 알 수 없는 -* 플래그와 단독 --를 종료 코드 2로 거부하고, -- 이후 인자는 리터럴 검색어로 처리한다.
+#   관련: POSIX.1-2024 Ch.12.2 Guidelines 4 & 10 (https://pubs.opengroup.org/onlinepubs/9799919799/), clig.dev (https://clig.dev/)
+#   개념: 옵션 종료자(--), Fail-Fast CLI 규약
+# 2 개행 포함 검색어 차단
+#   설명: POSIX grep -F는 패턴 내 개행을 다중 패턴(OR) 구분자로 해석하므로 빈 줄 매칭 폭주를 막기 위해 차단한다.
+#   관련: 『Efficient Linux at the Command Line』, POSIX.1-2024 grep(1)
+#   개념: 입력 경계 검증, Fail-Fast
+# 3 NUL 구분 결정론 정렬 트리 및 대소문자 무관 *.bak 격리·find 연산자 방어 (CWE-88)
+#   설명: -iname '*.bak' -prune으로 대소문자 무관 격리 백업 파일·디렉터리를 차단하고, -/!/(/)/, 접두 경로 정규화 및 -print0과 LC_ALL=C sort -z로 레코드 분리 없이 정렬한다.
+#   관련: MITRE CWE-88, 『Efficient Linux at the Command Line』, OWASP ASVS v5.0 V5.3.2, Google Shell Style Guide (https://google.github.io/styleguide/shellguide.html)
+#   개념: NUL 파이프라인, 인자 주입 방어, 격리 백업 차단
+# 4 고정 문자열·바이너리/FIFO/NO_COLOR/GREP_OPTIONS/대소문자 무관 *.bak 안전 검색
+#   설명: unset GREP_OPTIONS로 외부 grep 반전·색상 주입을 차단하고, -F/-I/-D skip/--color=never/--exclude='*.[bB][aA][kK]'/--exclude-dir='*.[bB][aA][kK]'로 격리 백업 제외 및 결정론적 무색상 출력을 보장한다.
+#   관련: https://no-color.org/, OWASP ASVS v5.0 V5.3.2, NIST SP 800-218 SSDF PW.8, 『읽기 쉬운 코드』 Ch.10, 『Code Complete 2』 Ch.11
+#   개념: 방어적 셸 실행, NO_COLOR 계약, 격리 백업 차단

@@ -5,8 +5,12 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] 스냅샷 저장·KST 날짜 경계·ID 기준 diff 대수 불변식·size_bytes 정규화 계약을 검증한다.
+# [동작] 단위 테스트, Hypothesis 속성 테스트, RuleBasedStateMachine으로 스냅샷 전이 무결성을 단언한다.
+# [확인] pytest tests/drive_sync/test_snapshot_diff_tracker.py 통과.
+# [한계] 실제 구글 드라이브 네트워크 I/O는 제외하고 스냅샷 JSON 직렬화·비교 로직만 검증한다.
 """스냅샷 저장과 직전 스냅샷 비교 검증."""
 import json
 import shutil
@@ -431,6 +435,22 @@ def test_stateful_snapshot_timeline_and_fault_injection() -> None:
         SnapshotTimelineStateMachine,
         settings=settings(max_examples=25, stateful_step_count=12, deadline=None),
     )
+
+
+def test_normalize_size_value_and_content_change_edge_types() -> None:
+    """size_bytes의 None/bool/숫자문자열/비숫자문자열 정규화 분기(:171,:174-177)를 검증한다."""
+    old_recs = [
+        {"id": "1", "name": "a.pdf", "folder_path": "", "sha256": "", "size_bytes": None},
+        {"id": "2", "name": "b.pdf", "folder_path": "", "sha256": "", "size_bytes": "1024"},
+        {"id": "3", "name": "c.pdf", "folder_path": "", "sha256": "", "size_bytes": "unknown"},
+    ]
+    new_recs = [
+        {"id": "1", "name": "a.pdf", "folder_path": "", "sha256": "", "size_bytes": True},
+        {"id": "2", "name": "b.pdf", "folder_path": "", "sha256": "", "size_bytes": 1024},
+        {"id": "3", "name": "c.pdf", "folder_path": "", "sha256": "", "size_bytes": "other"},
+    ]
+    diff = diff_snapshots(old_recs, new_recs)
+    assert [(c.id, c.old, c.new) for c in diff.content_changed] == [("3", "unknown", "other")]
 
 
 if __name__ == "__main__":

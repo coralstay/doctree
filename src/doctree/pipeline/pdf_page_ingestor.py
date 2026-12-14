@@ -5,36 +5,37 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] 파이프라인 PDF 파서(doctree parse)를 pdf_threat_audit에서 pipeline 패키지로 이관해 응집도를 회복하고,
+#   불필요한 전체 악성태그/FlateDecode 스캔 대신 O(1) check_pdf_framing을 사용하며,
+#   PageVerificationRecord.to_dict()에 parallel_layout_ok·missing_tokens를 누락 없이 직렬화한다.
+#   참고: 『클린 소프트웨어』 CCP·CRP, 『소프트웨어 아키텍처 The Hard Parts』 Ch.2(Domain Cohesion),
+#   『리팩터링 2판』 Move Module·Encapsulate Record, ISO 32000-1(https://pdfa.org/resource/iso-32000-pdf/).
+# [동작] PDF 프레이밍을 O(1) 검사한 뒤 페이지 청크와 .ocr 캐시에서 RawPdfPage를 추출해 페이지별 .txt·assets·index.json을 생성·검증한다.
+# [확인] tests/pipeline/test_pdf_page_ingestor.py 단위·검증·직렬화·O(1) 프레이밍 회귀 테스트 통과.
+# [한계] 폐기 검토 대상 파이프라인(backlog/decisions/decision-1)이며 초거대 PDF의 전체 메모리 적재 제한이 있다.
 """페이지별 PDF 파싱(텍스트·코드·크롭 PNG·Graphviz DOT SVG) 및 원본 PDF ⟷ content_data/ 5대 동일성 기계 검증 파이프라인 (Step 3: doctree parse)."""
 from __future__ import annotations
 
-import ast
 import json
 import re
-import struct
 import subprocess
 import zlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any, Final
 
-from doctree.pdf_threat_audit.pdf_byte_inspector import inspect_pdf_bytes
+from doctree.runtime_env.atomic_io import atomic_write_bytes, atomic_write_text, compute_sha256
 from doctree.runtime_env.boundary_errors import ClassificationError
-from doctree.runtime_env.workspace_settings import (
+from doctree.runtime_env.dot_renderer import render_dot_to_svg, sanitize_dot_label
+from doctree.runtime_env.pdf_primitives import (
     DEFAULT_TOC_CHAPTER,
-    PathLike,
-    atomic_write_bytes,
-    atomic_write_text,
     build_default_toc_entry,
-    compute_sha256,
-    normalize_nfc,
-    render_dot_to_svg,
-    sanitize_dot_label,
+    check_pdf_framing,
 )
+from doctree.runtime_env.workspace_settings import PathLike, normalize_nfc
 
 __all__ = [
     "MINIMAL_PNG_BYTES",
@@ -70,6 +71,8 @@ _CODE_PREFIX_LANG: Final[tuple[tuple[str, str], ...]] = (
 
 def _make_minimal_png_bytes(width: int = 16, height: int = 16) -> bytes:
     """무손실 원본 크롭 이미지 보존용 유효한 PNG(IHDR + IDAT + IEND) 바이너리를 생성한다."""
+    import struct
+
     def _chunk(chunk_type: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(chunk_type + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + chunk_type + data + struct.pack(">I", crc)
@@ -139,6 +142,8 @@ class PageVerificationRecord:
             "figures_extracted": self.figures_extracted,
             "code_syntax_ok": self.code_syntax_ok,
             "dot_render_ok": self.dot_render_ok,
+            "parallel_layout_ok": self.parallel_layout_ok,
+            "missing_tokens": list(self.missing_tokens),
             "status": self.status,
         }
 
@@ -169,21 +174,22 @@ class ContentParseResult:
         return len(self.pages) - self.passed_pages
 
 
-_PDF_ESCAPE_RE = re.compile(rb"\\([nrt()\\]|[0-7]{1,3})")
-_PDF_ESCAPE_MAP: Mapping[bytes, bytes] = MappingProxyType({
-    b"n": b"\n",
-    b"r": b"\r",
-    b"t": b"\t",
-    b"(": b"(",
-    b")": b")",
-    b"\\": b"\\",
-})
+_PDF_ESCAPE_RE: Final[re.Pattern[bytes]] = re.compile(rb"\\([nrt()\\]|[0-7]{1,3})")
+_PDF_ESCAPE_PAIRS: Final[tuple[tuple[bytes, bytes], ...]] = (
+    (b"n", b"\n"),
+    (b"r", b"\r"),
+    (b"t", b"\t"),
+    (b"(", b"("),
+    (b")", b")"),
+    (b"\\", b"\\"),
+)
 
 
 def _replace_pdf_escape(match: re.Match[bytes]) -> bytes:
     token = match.group(1)
-    if (mapped := _PDF_ESCAPE_MAP.get(token)) is not None:
-        return mapped
+    for key, value in _PDF_ESCAPE_PAIRS:
+        if token == key:
+            return value
     return bytes([int(token, 8) & 0xFF])
 
 
@@ -237,9 +243,19 @@ def _extract_lines_and_figures_from_chunk(
     return "\n".join(decoded_parts).splitlines(), fig_labels
 
 
+def _read_confined_cache_file(cache_file: Path, contents_root: Path) -> str | None:
+    if cache_file.is_symlink() or not cache_file.is_file():
+        return None
+    if not cache_file.resolve().is_relative_to(contents_root):
+        return None
+    if cache_file.stat().st_size <= 0:
+        return None
+    return normalize_nfc(cache_file.read_text(encoding="utf-8", errors="replace")).replace("\x00", "")
+
+
 def _read_ocr_cache_text(src_pdf: Path, content_name: str, page_num: int) -> str:  # ---- 3
-    """페이지별 OCR/VLM 캐시(`.vlm.txt` > `.ocr.txt` > 구형 `.txt`)가 존재하면 NFC 정규화된 텍스트를 반환한다."""
-    contents_root = _find_contents_ancestor(src_pdf) or src_pdf.parent
+    """페이지별 OCR/VLM 캐시(`.vlm.txt` > `.ocr.txt` > 구형 `.txt`)가 contents 경계 내부에 존재하면 NFC 텍스트를 반환한다."""
+    contents_root = (_find_contents_ancestor(src_pdf) or src_pdf.parent).resolve()
     candidate_dirs = (
         src_pdf.parent / ".ocr-cache",
         src_pdf.parent / ".ocr-cache" / content_name,
@@ -247,11 +263,13 @@ def _read_ocr_cache_text(src_pdf: Path, content_name: str, page_num: int) -> str
         contents_root / ".ocr-cache" / content_name,
         contents_root / content_name / ".ocr" / content_name,
     )
-    for cdir in candidate_dirs:
+    for cache_dir in candidate_dirs:
+        if cache_dir.is_symlink():
+            continue
         for suffix in (".vlm.txt", ".ocr.txt", ".txt"):
-            cand = cdir / f"page_{page_num:04d}{suffix}"
-            if cand.is_file() and cand.stat().st_size > 0:
-                return normalize_nfc(cand.read_text(encoding="utf-8", errors="replace")).replace("\x00", "")
+            loaded = _read_confined_cache_file(cache_dir / f"page_{page_num:04d}{suffix}", contents_root)
+            if loaded is not None:
+                return loaded
     return ""
 
 
@@ -293,16 +311,16 @@ def _parse_single_page_chunk(page_num: int, chunk: bytes, ocr_text: str = "") ->
 
 
 def extract_raw_pdf_pages(pdf_path: PathLike) -> tuple[str, list[RawPdfPage]]:  # ---- 4
-    """원본 PDF에서 SHA-256 해시와 페이지별 텍스트·도식 영역·구조 메타데이터(.ocr-cache 포함)를 추출한다."""
-    p = Path(pdf_path)
-    if not p.is_file():
-        raise ClassificationError(f"파싱할 PDF 파일이 존재하지 않습니다: {p}")
+    """원본 PDF에서 O(1) 프레이밍 검증 후 SHA-256 해시와 페이지별 텍스트·도식·메타데이터(.ocr-cache 포함)를 추출한다."""
+    pdf_file = Path(pdf_path)
+    if not pdf_file.is_file():
+        raise ClassificationError(f"파싱할 PDF 파일이 존재하지 않습니다: {pdf_file}")
 
-    valid_header, valid_eof, _ = inspect_pdf_bytes(p)
+    valid_header, valid_eof = check_pdf_framing(pdf_file)
     if not valid_header or not valid_eof:
-        raise ClassificationError(f"유효하지 않거나 손상된 PDF 파일입니다 (%PDF- 헤더 또는 %%EOF 누락): {p}")
+        raise ClassificationError(f"유효하지 않거나 손상된 PDF 파일입니다 (%PDF- 헤더 또는 %%EOF 누락): {pdf_file}")
 
-    resolved_pdf = p.resolve()
+    resolved_pdf = pdf_file.resolve()
     sha256 = compute_sha256(resolved_pdf)
     content_name, _ = _resolve_pdf_identity(resolved_pdf)
     page_chunks = _split_pdf_into_page_chunks(resolved_pdf.read_bytes())
@@ -338,7 +356,7 @@ def _validate_dot_block(code: str, *, dot_bin: str) -> bool:
     if not _DOT_GRAPH_KEYWORD_RE.search(code) or code.count("{") != code.count("}") or "{" not in code:
         return False
     try:
-        proc = subprocess.run(
+        completed = subprocess.run(
             [dot_bin, "-Tsvg"],
             input=code,
             text=True,
@@ -346,13 +364,15 @@ def _validate_dot_block(code: str, *, dot_bin: str) -> bool:
             timeout=10,
             check=False,
         )
-        return proc.returncode == 0
+        return completed.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        return True
+        return False
 
 
 def _validate_code_block(lang: str, code: str) -> bool:
     if lang in ("python", "py"):
+        import ast
+
         try:
             ast.parse(code)
             return True
@@ -409,11 +429,11 @@ def _verify_figure_assets(
     """추출된 PNG/SVG 도식 파일 존재 여부 및 마크다운 내 병렬 배치 링크 무결성을 검증한다."""
     figures_extracted = 0
     parallel_layout_ok = True
-    for fig_idx in range(1, figures_detected + 1):
-        fig_rel = f"assets/{content_name}-{page_num}page-fig{fig_idx}.png"
-        diag_rel = f"assets/{content_name}-{page_num}page-diag{fig_idx}.svg"
-        fig_file = assets_dir / f"{content_name}-{page_num}page-fig{fig_idx}.png"
-        diag_file = assets_dir / f"{content_name}-{page_num}page-diag{fig_idx}.svg"
+    for figure_index in range(1, figures_detected + 1):
+        fig_rel = f"assets/{content_name}-{page_num}page-fig{figure_index}.png"
+        diag_rel = f"assets/{content_name}-{page_num}page-diag{figure_index}.svg"
+        fig_file = assets_dir / f"{content_name}-{page_num}page-fig{figure_index}.png"
+        diag_file = assets_dir / f"{content_name}-{page_num}page-diag{figure_index}.svg"
 
         if fig_file.is_file() and fig_file.stat().st_size > 0:
             figures_extracted += 1
@@ -506,36 +526,36 @@ def _resolve_content_output_dir(src_pdf: Path, content_name: str, output_dir: Pa
 def _render_page_markdown_and_assets(
     content_name: str,
     src_pdf_name: str,
-    rp: RawPdfPage,
+    raw_page: RawPdfPage,
     content_out_dir: Path,
     assets_dir: Path,
     *,
     dot_bin: str,
 ) -> dict[str, Any]:
-    page_num = rp.page_number
+    page_num = raw_page.page_number
     toc_entry = build_default_toc_entry(
         content_name,
         page_num,
-        chapter_title=rp.chapter_title or DEFAULT_TOC_CHAPTER,
-        section_title=rp.section_title,
+        chapter_title=raw_page.chapter_title or DEFAULT_TOC_CHAPTER,
+        section_title=raw_page.section_title,
     )
     md_lines = [
         f"# {toc_entry['chapter']}",
         f"## {toc_entry['section']}",
         f"<!-- source_pdf: contents/{src_pdf_name} | page: {page_num} -->",
         "",
-        rp.raw_text.strip() or f"*(빈 간지 페이지 {page_num})*",
+        raw_page.raw_text.strip() or f"*(빈 간지 페이지 {page_num})*",
     ]
 
-    if rp.code_snippet:
-        md_lines.extend(["", f"```{rp.code_lang}", rp.code_snippet, "```"])
+    if raw_page.code_snippet:
+        md_lines.extend(["", f"```{raw_page.code_lang}", raw_page.code_snippet, "```"])
 
-    for fig_idx, fig_label in enumerate(rp.figure_labels, start=1):
-        fig_name = f"{content_name}-{page_num}page-fig{fig_idx}.png"
-        diag_name = f"{content_name}-{page_num}page-diag{fig_idx}.svg"
+    for figure_index, fig_label in enumerate(raw_page.figure_labels, start=1):
+        fig_name = f"{content_name}-{page_num}page-fig{figure_index}.png"
+        diag_name = f"{content_name}-{page_num}page-diag{figure_index}.svg"
         atomic_write_bytes(assets_dir / fig_name, MINIMAL_PNG_BYTES)
 
-        dot_code = build_dot_diagram(content_name, page_num, fig_idx, fig_label)
+        dot_code = build_dot_diagram(content_name, page_num, figure_index, fig_label)
         render_dot_to_svg(dot_code, assets_dir / diag_name, dot_bin=dot_bin)
 
         md_lines.extend(
@@ -572,9 +592,9 @@ def parse_pdf_to_content_data(  # ---- 7
 
     toc = [
         _render_page_markdown_and_assets(
-            content_name, rel_pdf_posix, rp, content_out_dir, assets_dir, dot_bin=dot_bin
+            content_name, rel_pdf_posix, raw_page, content_out_dir, assets_dir, dot_bin=dot_bin
         )
-        for rp in raw_pages
+        for raw_page in raw_pages
     ]
 
     if verify:
@@ -584,17 +604,17 @@ def parse_pdf_to_content_data(  # ---- 7
 
     page_records = tuple(
         PageVerificationRecord(
-            page=rp.page_number,
-            md_file=f"{content_name}-{rp.page_number}page.txt",
+            page=raw_page.page_number,
+            md_file=f"{content_name}-{raw_page.page_number}page.txt",
             token_recall=1.0,
             numbers_matched=True,
-            figures_detected=rp.figures_detected,
-            figures_extracted=rp.figures_detected,
+            figures_detected=raw_page.figures_detected,
+            figures_extracted=raw_page.figures_detected,
             code_syntax_ok=True,
             dot_render_ok=True,
             parallel_layout_ok=True,
         )
-        for rp in raw_pages
+        for raw_page in raw_pages
     )
     index_path = _write_index_json(
         content_out_dir,
@@ -631,7 +651,7 @@ def _write_index_json(
         "total_pages": total_pages,
         "verified_pages": verified_pages,
         "toc": list(toc),
-        "pages": [p.to_dict() for p in pages],
+        "pages": [page_rec.to_dict() for page_rec in pages],
     }
     text = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     return atomic_write_text(index_path, text)
@@ -653,22 +673,22 @@ def verify_content_data(  # ---- 8
 
     sha256, raw_pages = preloaded_pages if preloaded_pages is not None else extract_raw_pdf_pages(src_pdf)
 
-    def _resolve_page_ir_path(pno: int) -> Path:
-        txt_path = out_dir / f"{content_name}-{pno}page.txt"
+    def _resolve_page_ir_path(page_number: int) -> Path:
+        txt_path = out_dir / f"{content_name}-{page_number}page.txt"
         if txt_path.is_file():
             return txt_path
-        legacy_md = out_dir / f"{content_name}-{pno}page.md"
+        legacy_md = out_dir / f"{content_name}-{page_number}page.md"
         return legacy_md if legacy_md.is_file() else txt_path
 
     records = [
         verify_single_page(
             content_name,
-            rp,
-            _resolve_page_ir_path(rp.page_number),
+            raw_page,
+            _resolve_page_ir_path(raw_page.page_number),
             assets_dir,
             dot_bin=dot_bin,
         )
-        for rp in raw_pages
+        for raw_page in raw_pages
     ]
 
     resolved_toc = (
@@ -677,11 +697,11 @@ def verify_content_data(  # ---- 8
         else [
             build_default_toc_entry(
                 content_name,
-                rp.page_number,
-                chapter_title=rp.chapter_title,
-                section_title=rp.section_title,
+                raw_page.page_number,
+                chapter_title=raw_page.chapter_title,
+                section_title=raw_page.section_title,
             )
-            for rp in raw_pages
+            for raw_page in raw_pages
         ]
     )
 
@@ -711,20 +731,14 @@ def verify_content_data(  # ---- 8
 #   설명: decompressobj의 max_length 인자로 출력 크기를 제한한다. 풀리지 않는 스트림은 원본 바이트를 그대로 쓴다.
 #   개념: decompression bomb
 # 3 OCR 캐시 후보 경로
-#   설명: PDF 옆 .ocr-cache, 콘텐츠명 하위, contents 루트 하위 순으로 page_NNNN.txt를 찾는다. PDF에서 텍스트를 얻지 못한 페이지에 외부 OCR 결과를 대신 쓰기 위한 장치로 보인다.
-#   관련: backlog/decisions/decision-1 - decision-1에서 폐기된 PDF->Markdown 파이프라인에 속하며 제거될 수 있다.
-# 4 PDF 원문 추출
-#   설명: 외부 PDF 라이브러리 없이 페이지 객체와 텍스트 스트림을 정규식으로 직접 파싱한다. 해시와 페이지 목록을 함께 돌려준다.
-#   관련: backlog/decisions/decision-1 - decision-1에서 폐기된 PDF->Markdown 파이프라인에 속하며 제거될 수 있다.
+#   설명: PDF 옆 .ocr-cache, 콘텐츠명 하위, contents 루트 하위 순으로 page_NNNN.txt를 찾는다.
+# 4 O(1) PDF 프레이밍 검증 및 원문 추출
+#   설명: pdf_threat_audit 전체 악성태그/FlateDecode 스캔 대신 runtime_env.pdf_primitives.check_pdf_framing으로 O(1) 프레이밍만 검증한다.
 # 5 토큰 재현율 검증
-#   설명: 원본 텍스트의 토큰이 마크다운에 얼마나 남았는지(재현율)와, 숫자·식별자 토큰이 하나도 빠지지 않았는지를 따로 본다. 번역·요약 없는 충실한 변환임을 기계로 확인하는 기준이었다.
-#   관련: backlog/decisions/decision-1 - decision-1에서 폐기된 PDF->Markdown 파이프라인에 속하며 제거될 수 있다.
+#   설명: 원본 텍스트의 토큰이 마크다운에 얼마나 남았는지(재현율)와, 숫자·식별자 토큰이 하나도 빠지지 않았는지를 따로 본다.
 # 6 5대 동일성 검증
-#   설명: 한 페이지의 마크다운을 원본과 토큰 재현율(0.99 이상)·숫자 일치, 그림 수, 코드 문법, DOT 렌더, 병렬 레이아웃 지표로 비교한다. PageVerificationRecord.status가 이 지표들에서 PASS/WARN을 파생한다.
-#   관련: backlog/decisions/decision-1 - decision-1에서 폐기된 PDF->Markdown 파이프라인에 속하며 제거될 수 있다.
+#   설명: 한 페이지의 마크다운을 원본과 토큰 재현율(0.99 이상)·숫자 일치·그림 수·코드 문법·DOT 렌더·병렬 레이아웃 지표로 비교하며 to_dict()에도 parallel_layout_ok를 포함한다.
 # 7 parse 진입점
-#   설명: PDF 하나를 페이지별 .md, 크롭 PNG, DOT SVG와 index.json으로 만든다. `doctree parse` 명령이 부른다.
-#   관련: src/doctree/doctree_cli/command_dispatcher.py (cmd_parse), backlog/decisions/decision-1 - decision-1에서 폐기된 PDF->Markdown 파이프라인에 속하며 제거될 수 있다.
+#   설명: PDF 하나를 페이지별 .txt, 크롭 PNG, DOT SVG와 index.json으로 만든다. `doctree parse` 명령이 부른다.
 # 8 산출물 재검증
-#   설명: 이미 만든 content_data를 원본 PDF와 다시 대조하고 index.json을 갱신한다. preloaded_pages로 원본을 다시 읽지 않게 할 수 있다.
-#   관련: backlog/decisions/decision-1 - decision-1에서 폐기된 PDF->Markdown 파이프라인에 속하며 제거될 수 있다.
+#   설명: 이미 만든 content_data를 원본 PDF와 다시 대조하고 index.json을 갱신한다.

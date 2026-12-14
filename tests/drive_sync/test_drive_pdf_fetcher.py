@@ -5,8 +5,14 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] Google Drive 수집기의 token.json 0o600 권한, OAuth/토큰 갱신 가드, API pageSize·폴더맵 계약, 무한 페이지네이션 차단, 다중 부모 해소 및 카세트 계약을 검증한다.
+#   참고: 『유닛 테스팅 단위 테스트』 Ch.5, ISTQB CTFL v4.0.1 §4.3, Papadakis et al. (2019),
+#   OAuth 2.0 RFC 6749(https://datatracker.ietf.org/doc/html/rfc6749), CWE-732.
+# [동작] 오프라인 모킹·YAML 카세트 재생·Hypothesis PBT·보안 엣지케이스 테스트를 실행한다.
+# [확인] pytest tests/drive_sync/test_drive_pdf_fetcher.py 및 unittest 모두 통과.
+# [한계] 실제 Google Drive OAuth 브라우저 로그인 흐름은 오프라인 모킹으로 대체한다.
 import os
 import shutil
 import tempfile
@@ -190,19 +196,25 @@ class TestGoogleDriveManager(unittest.TestCase):
                 self.assertIsNone(d_no_cred.service_account_file)
                 self.assertEqual(d_no_cred.token_file, Path("token.json"))
 
-                # 2) 현재 디렉터리에 credentials.json이 존재할 때 자동 감지 (알 수 없는 형식 또는 비객체 JSON이면 service=None)
+                # 2) 현재 디렉터리에 credentials.json이 존재할 때 자동 감지 (알 수 없는 형식은 InstalledAppFlow 미호출 + stderr 경고)
+                import contextlib
+                import io as _io
+
                 Path("credentials.json").write_text(json.dumps({"unknown_key": 123}), encoding="utf-8")
-                d_unknown = GoogleDriveManager(service_account_file=None)
-                self.assertEqual(d_unknown.service_account_file, "credentials.json")
-                self.assertIsNone(d_unknown.service)
+                err_buf = _io.StringIO()
+                with (
+                    patch("doctree.drive_sync.drive_pdf_fetcher.InstalledAppFlow.from_client_secrets_file") as mock_unknown_flow,
+                    contextlib.redirect_stderr(err_buf),
+                ):
+                    d_unknown = GoogleDriveManager(service_account_file=None)
+                self.assertEqual((d_unknown.service_account_file, d_unknown.service), ("credentials.json", None))
+                mock_unknown_flow.assert_not_called()
+                self.assertIn("알 수 없는 인증 파일 형식", err_buf.getvalue())
 
                 Path("credentials.json").write_text(json.dumps(["not", "a", "dict"]), encoding="utf-8")
                 self.assertIsNone(GoogleDriveManager(service_account_file="credentials.json").service)
-
-                # 3) credentials.json이 잘못된 JSON일 때 외부 except 블록 처리
                 Path("credentials.json").write_text("{corrupt json", encoding="utf-8")
-                d_corrupt_cred = GoogleDriveManager(service_account_file="credentials.json")
-                self.assertIsNone(d_corrupt_cred.service)
+                self.assertIsNone(GoogleDriveManager(service_account_file="credentials.json").service)
 
                 # 4) token.json이 유효할 때 (즉시 인증 완료)
                 Path("token.json").write_text("{}", encoding="utf-8")
@@ -219,29 +231,26 @@ class TestGoogleDriveManager(unittest.TestCase):
                         patch("doctree.drive_sync.drive_pdf_fetcher.Request"), \
                         patch("doctree.drive_sync.drive_pdf_fetcher.build", return_value="svc_refreshed"):
                     d_ref = GoogleDriveManager(service_account_file="credentials.json")
-                    self.assertEqual(d_ref.service, "svc_refreshed")
                     expired_creds.refresh.assert_called_once()
-                    self.assertEqual(Path("token.json").read_text(encoding="utf-8"), '{"refreshed": true}')
+                    self.assertEqual((d_ref.service, Path("token.json").read_text(encoding="utf-8")), ("svc_refreshed", '{"refreshed": true}'))
 
-                # 6) token.json 로드 중 예외 발생 + credentials.json은 존재하지 않을 때
+                # 6) token.json 로드 중 예외 발생 + credentials.json 부재
                 Path("credentials.json").unlink()
                 with patch("doctree.drive_sync.drive_pdf_fetcher.Credentials.from_authorized_user_file", side_effect=ValueError("bad token")):
-                    d_missing_cred = GoogleDriveManager(service_account_file="non_existent_creds.json")
-                    self.assertIsNone(d_missing_cred.service)
+                    self.assertIsNone(GoogleDriveManager(service_account_file="non_existent_creds.json").service)
 
-                # 7) token.json이 만료되고 refresh_token도 없을 때 credentials.json(OAuth installed)으로 폴백
+                # 7) token.json 미갱신(expired=False, refresh_token=None) -> refresh 미호출 후 OAuth installed 폴백
                 no_rt_creds = MagicMock(valid=False, expired=False, refresh_token=None)
                 Path("credentials.json").write_text(json.dumps({"installed": {"client_id": "cid"}}), encoding="utf-8")
                 oauth_creds = MagicMock()
                 oauth_creds.to_json.return_value = '{"oauth": "ok"}'
-                mock_flow = MagicMock()
-                mock_flow.run_local_server.return_value = oauth_creds
+                mock_flow = MagicMock(run_local_server=MagicMock(return_value=oauth_creds))
                 with patch("doctree.drive_sync.drive_pdf_fetcher.Credentials.from_authorized_user_file", return_value=no_rt_creds), \
                         patch("doctree.drive_sync.drive_pdf_fetcher.InstalledAppFlow.from_client_secrets_file", return_value=mock_flow), \
                         patch("doctree.drive_sync.drive_pdf_fetcher.build", return_value="svc_oauth"):
                     d_oauth = GoogleDriveManager(service_account_file="credentials.json")
-                    self.assertEqual(d_oauth.service, "svc_oauth")
-                    self.assertEqual(Path("token.json").read_text(encoding="utf-8"), '{"oauth": "ok"}')
+                    no_rt_creds.refresh.assert_not_called()
+                    self.assertEqual((d_oauth.service, Path("token.json").read_text(encoding="utf-8")), ("svc_oauth", '{"oauth": "ok"}'))
         finally:
             os.chdir(old_cwd)
 
@@ -548,6 +557,177 @@ def test_property_fuzz_safe_non_negative_int_and_is_pdf_item(
 
     verdict = is_pdf_item({"name": raw_name, "mimeType": raw_mime})
     assert isinstance(verdict, bool)
+
+
+def test_drive_token_file_0600_pagination_cycle_and_multi_parent(tmp_path: Path) -> None:
+    """[Adversarial + Fault Injection] token.json 0o600 권한, 무한 nextPageToken 루프 차단, 다중 부모 중 범위 내 폴더 해소를 검증한다."""
+    import stat
+    from unittest.mock import patch
+
+    from doctree.drive_sync.drive_pdf_fetcher import GoogleDriveManager
+    from doctree.runtime_env.boundary_errors import DriveListError
+
+    # 1) token.json 갱신 저장 권한은 반드시 0o600(소유자 전용)이어야 한다
+    token_path = tmp_path / "token.json"
+    token_path.write_text("{}", encoding="utf-8")
+    fake_creds = MagicMock(valid=False, expired=True, refresh_token="rt-1")
+    fake_creds.to_json.return_value = '{"token": "secret"}'
+    with (
+        patch("doctree.drive_sync.drive_pdf_fetcher.Credentials.from_authorized_user_file", return_value=fake_creds),
+        patch("doctree.drive_sync.drive_pdf_fetcher.Request", return_value=object()),
+        patch("doctree.drive_sync.drive_pdf_fetcher.build", return_value=MagicMock()),
+        patch("doctree.drive_sync.drive_pdf_fetcher.GOOGLE_API_AVAILABLE", True),
+    ):
+        mgr = GoogleDriveManager(service_account_file=str(tmp_path / "creds.json"))
+        mgr.token_file = token_path
+        mgr._authenticate()  # noqa: SLF001
+    assert stat.S_IMODE(token_path.stat().st_mode) == 0o600
+
+    # 2) 동일한 nextPageToken 반복 시 무한 루프 대신 DriveListError로 즉시 차단
+    cycling_drive = make_drive(
+        None,
+        pages=[
+            {"files": [{"id": "p1", "name": "a.pdf", "mimeType": PDF, "parents": ["root_id"]}], "nextPageToken": "loop-tok"},
+            {"files": [{"id": "p2", "name": "b.pdf", "mimeType": PDF, "parents": ["root_id"]}], "nextPageToken": "loop-tok"},
+        ],
+    )
+    with pytest.raises(DriveListError, match=r"순환|상한"):
+        cycling_drive.list_pdf_files()
+
+    # 3) 다중 부모 중 첫 번째 부모는 범위 외이고 두 번째 부모가 지정 folder_id 하위인 경우 정상 포함
+    multi_items = [
+        {"id": "outside", "name": "Outside", "mimeType": FOLDER, "parents": ["root_id"]},
+        {"id": "target_root", "name": "Books", "mimeType": FOLDER, "parents": ["root_id"]},
+        {"id": "sub_cat", "name": "DB", "mimeType": FOLDER, "parents": ["target_root"]},
+        {"id": "multi_pdf", "name": "Multi.pdf", "mimeType": PDF, "parents": ["outside", "sub_cat"]},
+    ]
+    found = make_drive(multi_items, folder_id="target_root").list_pdf_files()
+    assert [(f["id"], f["folder_path"]) for f in found] == [("multi_pdf", "DB")]
+
+
+def test_drive_manager_diagnostics_written_to_stderr_never_stdout(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """[CLIG.dev 출력 분리 회귀] GoogleDriveManager의 경고·오류 진단 메시지는 stderr에만 출력되고 stdout은 비어 있어야 한다."""
+    from doctree.drive_sync.drive_pdf_fetcher import GoogleDriveManager
+
+    corrupt_token = tmp_path / "token.json"
+    corrupt_token.write_text("{corrupt json", encoding="utf-8")
+    mgr = GoogleDriveManager(service_account_file=str(tmp_path / "missing_credentials.json"))
+    assert mgr.list_pdf_files() == []
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "[GoogleDriveManager]" in captured.err
+
+
+def test_drive_fetcher_auth_guards_api_contract_and_folders_map_isolation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """[Round 4 변이 회귀] 명시 인자/SDK 부재/웹 OAuth/토큰 미갱신/_safe_non_negative_int/pageSize=1000/PDF 폴더맵 격리를 검증한다."""
+    import json
+
+    from doctree.drive_sync import drive_pdf_fetcher as dpf
+
+    # 1) _safe_non_negative_int 정확한 0 폴백(:81:20) 및 상수 계약
+    assert _safe_non_negative_int("abc") == 0
+    assert _safe_non_negative_int(-5) == 0
+    assert _safe_non_negative_int(True) == 0
+    assert _safe_non_negative_int(None) == 0
+    assert _safe_non_negative_int(float("inf")) == 0
+    assert _safe_non_negative_int("42") == 42
+    assert dpf._BYTES_PER_GIB == 1024**3  # noqa: SLF001
+    assert dpf._MAX_DRIVE_PAGES == 10_000  # noqa: SLF001
+
+    # 2) GOOGLE_SERVICE_ACCOUNT_FILE 미설정 시 명시 인자 보존(:107:25) & GOOGLE_API_AVAILABLE=False 시 _authenticate 미호출(:115:32)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("GOOGLE_SERVICE_ACCOUNT_FILE", raising=False)
+    monkeypatch.delenv("GOOGLE_DRIVE_FOLDER_ID", raising=False)
+    cred_path = tmp_path / "explicit_creds.json"
+    cred_path.write_text(json.dumps({"web": {"client_id": "web-id"}}), encoding="utf-8")
+    with (
+        patch.object(dpf, "GOOGLE_API_AVAILABLE", False),
+        patch.object(GoogleDriveManager, "_authenticate") as mock_auth,
+    ):
+        mgr_no_sdk = GoogleDriveManager(service_account_file=str(cred_path), folder_id="fid_1")
+    assert mgr_no_sdk.service_account_file == str(cred_path)
+    assert mgr_no_sdk.folder_id == "fid_1"
+    mock_auth.assert_not_called()
+
+    # 3) _load_credentials_from_secret_file: service_account_file=None 방어(:139:45) 및 "web" 단독 OAuth 허용(:155)
+    mgr_none = GoogleDriveManager(service_account_file=None)
+    mgr_none.service_account_file = None
+    assert mgr_none._load_credentials_from_secret_file() is None  # noqa: SLF001
+    assert "인증 키 파일" in capsys.readouterr().err
+
+    web_creds = MagicMock()
+    web_creds.to_json.return_value = '{"web": true}'
+    web_flow = MagicMock()
+    web_flow.run_local_server.return_value = web_creds
+    with (
+        patch.object(dpf, "GOOGLE_API_AVAILABLE", True),
+        patch("doctree.drive_sync.drive_pdf_fetcher.InstalledAppFlow.from_client_secrets_file", return_value=web_flow) as mock_web_flow,
+        patch("doctree.drive_sync.drive_pdf_fetcher.build", return_value="svc_web"),
+    ):
+        mgr_web = GoogleDriveManager(service_account_file=str(cred_path))
+    assert mgr_web.service == "svc_web"
+    mock_web_flow.assert_called_once_with(str(cred_path), SCOPES)
+
+    # 4) files().list pageSize=1000 계약(:212) 및 PDF id가 다른 PDF의 parents와 일치해도 folders_map 오염 차단(:270)
+    items = [
+        {"id": "pdf_as_fake_parent", "name": "FakeParent.pdf", "mimeType": PDF, "parents": ["root_id"]},
+        {"id": "child_pdf", "name": "Child.pdf", "mimeType": PDF, "parents": ["pdf_as_fake_parent"]},
+    ]
+    drive = make_drive(items)
+    records = drive.list_pdf_files()
+    assert list_kwargs(drive)["pageSize"] == 1000
+    assert list_kwargs(drive)["spaces"] == "drive"
+    by_id = {r["id"]: r for r in records}
+    assert by_id["child_pdf"]["folder_path"] == ""
+
+    # 5) 페이지네이션 상한(_MAX_DRIVE_PAGES) 초과 시 DriveListError 발생(:224)
+    pages_over = [{"files": [], "nextPageToken": f"tok_{i}"} for i in range(3)]
+    drive_over = make_drive([], pages=pages_over)
+    with (
+        patch.object(dpf, "_MAX_DRIVE_PAGES", 2),
+        pytest.raises(DriveListError, match="페이지네이션 상한"),
+    ):
+        drive_over.list_pdf_files()
+
+
+def test_drive_fetcher_round5_tightens_world_readable_secret_files_on_load(tmp_path: Path) -> None:
+    """[Round 5 CWE-732 회귀] 0644 token.json / credentials.json은 로드 시 0600으로 자동 강화된다."""
+    import doctree.drive_sync.drive_pdf_fetcher as dpf
+
+    perm_dir = tmp_path / "perm_check"
+    perm_dir.mkdir()
+    loose_creds = perm_dir / "credentials.json"
+    loose_tok = perm_dir / "token.json"
+    loose_creds.write_text('{"type": "service_account"}', encoding="utf-8")
+    loose_tok.write_text("{}", encoding="utf-8")
+    loose_creds.chmod(0o644)
+    loose_tok.chmod(0o644)
+    valid_tok_creds = MagicMock(valid=True, expired=False, refresh_token=None)
+    with (
+        patch.object(dpf, "GOOGLE_API_AVAILABLE", True),
+        patch("doctree.drive_sync.drive_pdf_fetcher.Credentials.from_authorized_user_file", return_value=valid_tok_creds),
+        patch("doctree.drive_sync.drive_pdf_fetcher.build", return_value="svc_tightened"),
+    ):
+        mgr_perm = GoogleDriveManager(service_account_file=str(loose_creds))
+    assert mgr_perm.service == "svc_tightened"
+    assert (loose_tok.stat().st_mode & 0o777) == 0o600
+
+    loose_tok.unlink()
+    with (
+        patch.object(dpf, "GOOGLE_API_AVAILABLE", True),
+        patch("doctree.drive_sync.drive_pdf_fetcher.service_account.Credentials.from_service_account_file", return_value=MagicMock()),
+        patch("doctree.drive_sync.drive_pdf_fetcher.build", return_value="svc_sa_tight"),
+    ):
+        mgr_sa_perm = GoogleDriveManager(service_account_file=str(loose_creds))
+    assert mgr_sa_perm.service == "svc_sa_tight"
+    assert (loose_creds.stat().st_mode & 0o777) == 0o600
 
 
 if __name__ == "__main__":

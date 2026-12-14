@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# ---
+# title: uninstall
+# description: '{project_name} 도구체인 제거 스크립트 템플릿 ({profile})'
+# authors: [coralstay]
+# license: AGPL-3.0-only
+# status: draft
+# created_date: '2026-12-12'
+# updated_date: '2026-12-12'
+# ---
+# [왜] toolchain 프로필 스캐폴드 산출물이 POSIX 옵션 파싱과 source-header 규격을 기본 충족하도록 한다.
+#   참고: POSIX.1-2024 XBD §12.2, CLIG.dev(https://clig.dev/).
+# [동작] -h/--help·-V/--version·미지원 옵션을 검증한 뒤 제거 준비 메시지를 출력한다.
+# [확인] shellcheck, source-header lint --strict, cli-audit --strict 통과.
+# [한계] 기본 템플릿이므로 프로젝트별 실제 제거 단계는 생성 후 채워 넣는다.
+set -euo pipefail
+
+{{COMMON_TOOLCHAIN_CLI}}
+
+echo "Toolchain uninstall ready."

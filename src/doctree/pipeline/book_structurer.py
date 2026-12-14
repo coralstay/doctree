@@ -5,11 +5,19 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-22'
-# updated_date: '2026-11-22'
+# updated_date: '2026-12-12'
 # ---
+# [왜] 전사된 페이지를 장·절·문단 단위 섹션형 .txt IR로 무손실 구조화하고,
+#   도서명에 glob 메타문자([, *, ?)가 포함될 때 오삭제를 방지(glob.escape)하며 빈 제목 인덱스 오류를 차단한다.
+#   참고: 『리팩터링 2판』 상태 커서 분리, 『읽기 쉬운 코드』 축약 변수 제거, 『Code Complete 2』 경계 방어.
+# [동작] 입력: 페이지 텍스트 목록 또는 도서 질의 → 처리: 코드/수식/표/제목 파싱, 포함관계 감사,
+#   glob.escape 안전 정리 및 원자적 IR 파일 기록 → 출력: ParagraphUnit 목록 또는 BookParseResult.
+# [확인] pytest tests/pipeline/test_book_structurer.py (장·절 파싱·포함관계·glob 특수문자 안전성).
+# [한계] 목차 계층 자동 감지는 한국어·영문 표준 장/절 헤더 정규식 패턴에 의존한다.
 """Stage 3 전사 페이지(`.md`/`.vlm.txt`/`.ocr.txt`) -> `content_data/<도서>/*.txt` 섹션 IR 구조 파서."""
 from __future__ import annotations
 
+import glob
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -24,9 +32,10 @@ from doctree.pipeline.vision_ocr import (
     resolve_book_pdf,
     resolve_page_files,
 )
+from doctree.runtime_env.atomic_io import atomic_write_text
 from doctree.runtime_env.boundary_errors import ClassificationError
 from doctree.runtime_env.track_manifest import load_track_manifest
-from doctree.runtime_env.workspace_settings import PathLike, atomic_write_text, normalize_nfc
+from doctree.runtime_env.workspace_settings import PathLike, normalize_nfc
 
 __all__ = [
     "BookParseResult",
@@ -123,10 +132,10 @@ class _ParseCursor:
     current_unit: ParagraphUnit | None = None
     in_fence: bool = False
     fence_tag: str = ""
-    fence_buf: list[str] = field(default_factory=list)
-    table_buf: list[str] = field(default_factory=list)
+    fence_lines: list[str] = field(default_factory=list)
+    table_lines: list[str] = field(default_factory=list)
     in_math: bool = False
-    math_buf: list[str] = field(default_factory=list)
+    math_lines: list[str] = field(default_factory=list)
 
     def ensure_unit(self, page_no: int, line_no: int, title_hint: str = "") -> ParagraphUnit:
         if self.current_unit is None:
@@ -147,14 +156,14 @@ class _ParseCursor:
         )
 
     def flush_table(self) -> None:
-        if not self.table_buf or self.current_unit is None:
-            self.table_buf.clear()
+        if not self.table_lines or self.current_unit is None:
+            self.table_lines.clear()
             return
-        if len(self.table_buf) >= 2:
-            self.current_unit.tables.append("\n".join(self.table_buf))
+        if len(self.table_lines) >= 2:
+            self.current_unit.tables.append("\n".join(self.table_lines))
         else:
-            self.current_unit.prose_lines.extend(self.table_buf)
-        self.table_buf.clear()
+            self.current_unit.prose_lines.extend(self.table_lines)
+        self.table_lines.clear()
 
     def flush_unit(self) -> None:
         if self.current_unit is not None and self.current_unit.has_content:
@@ -206,115 +215,148 @@ def _append_fenced_block(unit: ParagraphUnit, tag: str, content: str) -> None:
         unit.code_blocks.append((canonical, content))
 
 
-def _handle_fence_step(raw_line: str, page_no: int, line_no: int, c: _ParseCursor) -> bool:
-    if not c.in_fence:
+def _handle_fence_step(raw_line: str, page_no: int, line_no: int, cursor: _ParseCursor) -> bool:
+    if not cursor.in_fence:
         open_m = _FENCE_OPEN_RE.match(raw_line)
         if open_m is None:
             return False
-        c.flush_table()
-        c.in_fence = True
-        c.fence_tag = (open_m.group(1) or "").lower()
-        c.fence_buf = []
-        c.ensure_unit(page_no, line_no)
+        cursor.flush_table()
+        cursor.in_fence = True
+        cursor.fence_tag = (open_m.group(1) or "").lower()
+        cursor.fence_lines = []
+        cursor.ensure_unit(page_no, line_no)
         return True
     if _FENCE_CLOSE_RE.match(raw_line):
-        _append_fenced_block(c.ensure_unit(page_no, line_no), c.fence_tag, "\n".join(c.fence_buf).strip())
-        c.in_fence = False
-        c.fence_tag = ""
-        c.fence_buf = []
+        _append_fenced_block(cursor.ensure_unit(page_no, line_no), cursor.fence_tag, "\n".join(cursor.fence_lines).strip())
+        cursor.in_fence = False
+        cursor.fence_tag = ""
+        cursor.fence_lines = []
     else:
-        c.fence_buf.append(raw_line)
+        cursor.fence_lines.append(raw_line)
     return True
 
 
-def _handle_math_step(raw_line: str, page_no: int, line_no: int, c: _ParseCursor) -> bool:
+def _handle_math_step(raw_line: str, page_no: int, line_no: int, cursor: _ParseCursor) -> bool:
     stripped = raw_line.strip()
-    if not c.in_math:
+    if not cursor.in_math:
         if not stripped.startswith("$$"):
             return False
-        unit = c.ensure_unit(page_no, line_no)
+        unit = cursor.ensure_unit(page_no, line_no)
         if stripped.endswith("$$") and len(stripped) > 4:
             unit.formulas.append(stripped[2:-2].strip())
             return True
-        c.in_math = True
+        cursor.in_math = True
         lead = stripped[2:].strip()
-        c.math_buf = [lead] if lead else []
+        cursor.math_lines = [lead] if lead else []
         return True
     if stripped.endswith("$$"):
         tail = stripped[:-2].strip()
         if tail:
-            c.math_buf.append(tail)
-        c.ensure_unit(page_no, line_no).formulas.append("\n".join(c.math_buf).strip())
-        c.in_math = False
-        c.math_buf = []
+            cursor.math_lines.append(tail)
+        cursor.ensure_unit(page_no, line_no).formulas.append("\n".join(cursor.math_lines).strip())
+        cursor.in_math = False
+        cursor.math_lines = []
     else:
-        c.math_buf.append(raw_line)
+        cursor.math_lines.append(raw_line)
     return True
 
 
-def _apply_section_heading(ch_num: int, title: str, page_no: int, line_no: int, c: _ParseCursor) -> None:
-    if c.current_unit is not None and not c.current_unit.has_content:
-        c.current_unit.title = title
-        c.current_unit.line = line_no
+def _apply_section_heading(ch_num: int, title: str, page_no: int, line_no: int, cursor: _ParseCursor) -> None:
+    if cursor.current_unit is not None and not cursor.current_unit.has_content:
+        cursor.current_unit.title = title
+        cursor.current_unit.line = line_no
         return
-    c.flush_unit()
-    if c.chapter_num != ch_num or c.section_dir == "01_본문_실습":
-        c.chapter_num = ch_num
-        c.section_title = f"{ch_num}장"
-        c.section_dir = f"{ch_num:02d}_{slug_from_title(title)[:28]}"
-    c.current_unit = c.new_unit(page_no, line_no, title)
+    cursor.flush_unit()
+    if cursor.chapter_num != ch_num or cursor.section_dir == "01_본문_실습":
+        cursor.chapter_num = ch_num
+        cursor.section_title = f"{ch_num}장"
+        cursor.section_dir = f"{ch_num:02d}_{slug_from_title(title)[:28]}"
+    cursor.current_unit = cursor.new_unit(page_no, line_no, title)
 
 
-def _handle_heading_step(stripped: str, page_no: int, line_no: int, c: _ParseCursor) -> bool:
-    chap_m = _CHAPTER_HEADING_RE.match(stripped)
-    if chap_m:
-        c.flush_unit()
-        num_txt = chap_m.group(1) or chap_m.group(3) or chap_m.group(5)
-        heading = _clean_heading_title(chap_m.group(2) or chap_m.group(4) or chap_m.group(6) or "")
-        c.chapter_num = int(num_txt)
-        c.section_title = f"{c.chapter_num}장. {heading}"
-        c.section_dir = f"{c.chapter_num:02d}_{slug_from_title(heading)[:30]}"
-        c.current_unit = c.new_unit(page_no, line_no, heading)
+def _apply_chapter_heading(
+    chapter_match: re.Match[str],
+    page_no: int,
+    line_no: int,
+    cursor: _ParseCursor,
+) -> None:
+    cursor.flush_unit()
+    num_txt = next(group for group in (chapter_match.group(1), chapter_match.group(3), chapter_match.group(5)) if group)
+    raw_heading = next(
+        (group for group in (chapter_match.group(2), chapter_match.group(4), chapter_match.group(6)) if group),
+        "",
+    )
+    heading = _clean_heading_title(raw_heading)
+    cursor.chapter_num = int(num_txt)
+    cursor.section_title = f"{cursor.chapter_num}장. {heading}"
+    cursor.section_dir = f"{cursor.chapter_num:02d}_{slug_from_title(heading)[:30]}"
+    cursor.current_unit = cursor.new_unit(page_no, line_no, heading)
+
+
+def _is_valid_numbered_section(
+    section_match: re.Match[str],
+    stripped: str,
+    ch_n: int,
+    sec_n: int,
+) -> bool:
+    if section_match.group(1) or stripped.startswith("#"):
+        return True
+    return 1 <= ch_n <= 30 and 1 <= sec_n <= 30 and not stripped.endswith((".", "다.", "요."))
+
+
+def _handle_heading_step(stripped: str, page_no: int, line_no: int, cursor: _ParseCursor) -> bool:
+    chapter_match = _CHAPTER_HEADING_RE.match(stripped)
+    if chapter_match:
+        _apply_chapter_heading(chapter_match, page_no, line_no, cursor)
         return True
 
-    sec_m = _SECTION_HEADING_RE.match(stripped)
-    if not sec_m or len(stripped) > 80:
+    section_match = _SECTION_HEADING_RE.match(stripped)
+    if not section_match or len(stripped) > 80:
         return False
-    if sec_m.group(2) and sec_m.group(3):
-        ch_n, sec_n = int(sec_m.group(2)), int(sec_m.group(3))
-        if (bool(sec_m.group(1)) or stripped.startswith("#")) or (1 <= ch_n <= 30 and 1 <= sec_n <= 30 and not stripped.endswith((".", "다.", "요."))):
-            _apply_section_heading(ch_n, f"{ch_n}.{sec_n} {_clean_heading_title(sec_m.group(4) or '')}", page_no, line_no, c)
-            return True
-        return False
-    _apply_section_heading(c.chapter_num, _clean_heading_title(sec_m.group(5) or ""), page_no, line_no, c)
+    if section_match.group(2) and section_match.group(3):
+        ch_n, sec_n = int(section_match.group(2)), int(section_match.group(3))
+        if not _is_valid_numbered_section(section_match, stripped, ch_n, sec_n):
+            return False
+        title = f"{ch_n}.{sec_n} {_clean_heading_title(section_match.group(4) or '')}"
+        _apply_section_heading(ch_n, title, page_no, line_no, cursor)
+        return True
+    _apply_section_heading(cursor.chapter_num, _clean_heading_title(section_match.group(5) or ""), page_no, line_no, cursor)
     return True
 
 
 def _collect_inline_math(stripped: str, unit: ParagraphUnit) -> None:
-    for m_math in _INLINE_MATH_RE.finditer(stripped):
-        expr = m_math.group(1).strip()
+    for math_match in _INLINE_MATH_RE.finditer(stripped):
+        expr = math_match.group(1).strip()
         if any(op in expr for op in ("=", "\\", "^", "_", "+", "-", "/")) and expr not in unit.formulas:
             unit.formulas.append(expr)
 
 
-def _handle_prose_or_table_step(raw_line: str, page_no: int, line_no: int, c: _ParseCursor) -> None:
+def _should_flush_on_blank(cursor: _ParseCursor) -> bool:
+    unit = cursor.current_unit
+    if unit is None:
+        return False
+    prose_len = sum(len(ln) for ln in unit.prose_lines)
+    if prose_len >= cursor.max_prose_chars:
+        return True
+    has_rich = bool(unit.code_blocks or unit.tables or unit.figures)
+    return has_rich and prose_len >= 80
+
+
+def _handle_prose_or_table_step(raw_line: str, page_no: int, line_no: int, cursor: _ParseCursor) -> None:
     stripped = raw_line.strip()
     if stripped.startswith("|") and stripped.endswith("|") and stripped.count("|") >= 2:
-        c.ensure_unit(page_no, line_no)
-        c.table_buf.append(raw_line)
+        cursor.ensure_unit(page_no, line_no)
+        cursor.table_lines.append(raw_line)
         return
-    c.flush_table()
-    if _handle_heading_step(stripped, page_no, line_no, c):
+    cursor.flush_table()
+    if _handle_heading_step(stripped, page_no, line_no, cursor):
         return
     if not stripped:
-        if c.current_unit is not None:
-            prose_len = sum(len(ln) for ln in c.current_unit.prose_lines)
-            rich = bool(c.current_unit.code_blocks or c.current_unit.tables or c.current_unit.figures)
-            if (rich and prose_len >= 80) or prose_len >= c.max_prose_chars:
-                c.flush_unit()
+        if _should_flush_on_blank(cursor):
+            cursor.flush_unit()
         return
 
-    unit = c.ensure_unit(page_no, line_no)
+    unit = cursor.ensure_unit(page_no, line_no)
     unit.prose_lines.append(stripped)
     _collect_inline_math(stripped, unit)
 
@@ -328,23 +370,27 @@ def _should_stitch_next_page(current_unit: ParagraphUnit | None, next_page_text:
     return bool(current_unit.prose_lines and not _TERMINAL_PUNCT_RE.search(current_unit.prose_lines[-1].strip()))
 
 
-def _finalize_page(raw_text: str, next_text: str | None, c: _ParseCursor) -> None:
-    c.flush_table()
-    if c.in_fence and c.fence_buf and c.current_unit is not None:
-        c.current_unit.prose_lines.append("\n".join(c.fence_buf))
-    c.in_fence = False
-    c.fence_tag = ""
-    c.fence_buf = []
-    if c.in_math and c.math_buf and c.current_unit is not None:
-        c.current_unit.formulas.append("\n".join(c.math_buf).strip())
-    c.in_math = False
-    c.math_buf = []
-    if "```" not in raw_text and c.current_unit is not None and not c.current_unit.code_blocks:
-        parts = split_page_parts(clean_ocr_text(raw_text), default_lang=c.target_lang)
-        c.current_unit.code_blocks.extend(("python", b) for b in parts.code)
-        c.current_unit.code_blocks.extend(parts.other_code)
-    if next_text is None or not _should_stitch_next_page(c.current_unit, next_text):
-        c.flush_unit()
+def _flush_unclosed_blocks(cursor: _ParseCursor) -> None:
+    if cursor.in_fence and cursor.fence_lines and cursor.current_unit is not None:
+        cursor.current_unit.prose_lines.append("\n".join(cursor.fence_lines))
+    cursor.in_fence = False
+    cursor.fence_tag = ""
+    cursor.fence_lines = []
+    if cursor.in_math and cursor.math_lines and cursor.current_unit is not None:
+        cursor.current_unit.formulas.append("\n".join(cursor.math_lines).strip())
+    cursor.in_math = False
+    cursor.math_lines = []
+
+
+def _finalize_page(raw_text: str, next_text: str | None, cursor: _ParseCursor) -> None:
+    cursor.flush_table()
+    _flush_unclosed_blocks(cursor)
+    if "```" not in raw_text and cursor.current_unit is not None and not cursor.current_unit.code_blocks:
+        parts = split_page_parts(clean_ocr_text(raw_text), default_lang=cursor.target_lang)
+        cursor.current_unit.code_blocks.extend(("python", block) for block in parts.code)
+        cursor.current_unit.code_blocks.extend(parts.other_code)
+    if next_text is None or not _should_stitch_next_page(cursor.current_unit, next_text):
+        cursor.flush_unit()
 
 
 def parse_pages_into_units(
@@ -356,7 +402,7 @@ def parse_pages_into_units(
 ) -> list[ParagraphUnit]:
     """`(page_no, raw_text)` 목록을 장·절·문단 `ParagraphUnit` 리스트로 파싱한다."""
     cursor = _ParseCursor(target_lang=target_lang, max_prose_chars=max_prose_chars)
-    for idx, (page_no, raw_text) in enumerate(page_texts):
+    for page_index, (page_no, raw_text) in enumerate(page_texts):
         is_md = "```" in raw_text or "$$" in raw_text
         cleaned = raw_text.strip() if is_md else clean_ocr_text(raw_text)
         if not cleaned.strip():
@@ -367,7 +413,7 @@ def parse_pages_into_units(
             if _handle_math_step(raw_line, page_no, line_no, cursor):
                 continue
             _handle_prose_or_table_step(raw_line, page_no, line_no, cursor)
-        next_text = page_texts[idx + 1][1] if (cross_page_stitch and idx + 1 < len(page_texts)) else None
+        next_text = page_texts[page_index + 1][1] if (cross_page_stitch and page_index + 1 < len(page_texts)) else None
         _finalize_page(raw_text, next_text, cursor)
     cursor.flush_unit()
     return cursor.units
@@ -375,6 +421,31 @@ def parse_pages_into_units(
 
 def _bounded_recall(captured: int, raw: int) -> float:
     return 1.0 if raw <= 0 else min(1.0, captured / raw)
+
+
+def _flatten_unit_text(unit: ParagraphUnit) -> str:
+    pieces = [unit.title, unit.section_title, *unit.prose_lines]
+    pieces.extend(block for _, block in unit.code_blocks)
+    pieces.extend(unit.tables)
+    pieces.extend(unit.formulas)
+    pieces.extend(unit.figures)
+    return "\n".join(pieces)
+
+
+def _count_raw_code_blocks(raw_parts: Sequence[Any]) -> int:
+    total = 0
+    for part in raw_parts:
+        total += sum(1 for block in part.code if block.strip())
+        total += sum(1 for lang, block in part.other_code if lang not in {"text", "output"} and block.strip())
+    return total
+
+
+def _compute_token_recall(raw_prose: str, parsed_compact: str) -> tuple[float, tuple[str, ...]]:
+    raw_tokens = list(dict.fromkeys(_CONTENT_TOKEN_RE.findall(raw_prose)))
+    if not raw_tokens:
+        return 1.0, ()
+    missing = tuple(token for token in raw_tokens if token.lower() not in parsed_compact)
+    return (len(raw_tokens) - len(missing)) / len(raw_tokens), missing
 
 
 def verify_content_inclusion(
@@ -385,38 +456,21 @@ def verify_content_inclusion(
 ) -> ContentInclusionReport:
     """원문 페이지 토큰·코드·표·수식·도해가 파싱 결과에 누락 없이 포함되었는지 검증한다."""
     raw_parts = [split_page_parts(txt) for _, txt in page_texts]
-    raw_prose = "\n".join(p.text for p in raw_parts)
-    parsed_chunks = [
-        "\n".join(
-            [u.title, u.section_title]
-            + u.prose_lines
-            + [b for _, b in u.code_blocks]
-            + u.tables
-            + u.formulas
-            + u.figures
-        )
-        for u in units
-    ]
-    parsed_compact = re.sub(r"\s+", "", "\n".join(parsed_chunks)).lower()
-    raw_tokens = list(dict.fromkeys(_CONTENT_TOKEN_RE.findall(raw_prose)))
-    missing = tuple(t for t in raw_tokens if t.lower() not in parsed_compact)
-    token_rec = (len(raw_tokens) - len(missing)) / len(raw_tokens) if raw_tokens else 1.0
-    raw_code_cnt = sum(
-        len([b for b in p.code if b.strip()]) + len([b for lang, b in p.other_code if lang not in {"text", "output"} and b.strip()])
-        for p in raw_parts
-    )
-    code_rec = _bounded_recall(sum(len(u.code_blocks) for u in units), raw_code_cnt)
-    tbl_rec = _bounded_recall(sum(len(u.tables) for u in units), sum(len(p.tables) for p in raw_parts))
-    fml_rec = _bounded_recall(sum(len(u.formulas) for u in units), sum(len(p.formulas) for p in raw_parts))
-    fig_rec = _bounded_recall(sum(len(u.figures) for u in units), sum(len(p.figures) for p in raw_parts))
-    passed = token_rec >= min_token_recall and code_rec >= 0.99 and tbl_rec >= 0.99 and fig_rec >= 0.99
+    raw_prose = "\n".join(part.text for part in raw_parts)
+    parsed_compact = re.sub(r"\s+", "", "\n".join(_flatten_unit_text(unit) for unit in units)).lower()
+    token_recall, missing = _compute_token_recall(raw_prose, parsed_compact)
+    code_recall = _bounded_recall(sum(len(unit.code_blocks) for unit in units), _count_raw_code_blocks(raw_parts))
+    table_recall = _bounded_recall(sum(len(unit.tables) for unit in units), sum(len(part.tables) for part in raw_parts))
+    formula_recall = _bounded_recall(sum(len(unit.formulas) for unit in units), sum(len(part.formulas) for part in raw_parts))
+    figure_recall = _bounded_recall(sum(len(unit.figures) for unit in units), sum(len(part.figures) for part in raw_parts))
+    passed = min(code_recall, table_recall, figure_recall) >= 0.99 and token_recall >= min_token_recall
     return ContentInclusionReport(
         passed=passed,
-        token_recall=round(token_rec, 4),
-        code_block_recall=round(code_rec, 4),
-        table_recall=round(tbl_rec, 4),
-        formula_recall=round(fml_rec, 4),
-        figure_recall=round(fig_rec, 4),
+        token_recall=round(token_recall, 4),
+        code_block_recall=round(code_recall, 4),
+        table_recall=round(table_recall, 4),
+        formula_recall=round(formula_recall, 4),
+        figure_recall=round(figure_recall, 4),
         missing_tokens=missing[:20],
     )
 
@@ -439,7 +493,8 @@ def format_unit_as_item(unit: ParagraphUnit, *, target_lang: str = "python") -> 
         else f"- **{unit.title}**: 원서 p.{unit.page} L{unit.line}의 핵심 개념과 코드입니다."
     )
     num_str = f"{unit.unit_num:03d}"
-    title = f"{num_str}. {unit.title}" if not unit.title[0].isdigit() else unit.title
+    clean_title = unit.title or f"문단 {unit.unit_num}"
+    title = f"{num_str}. {clean_title}" if not clean_title[:1].isdigit() else clean_title
     item: dict[str, Any] = {
         "section_dir": unit.section_dir,
         "section_title": unit.section_title,
@@ -468,13 +523,23 @@ def format_unit_as_item(unit: ParagraphUnit, *, target_lang: str = "python") -> 
 def _load_selected_pages(ocr_dir: Path, start: int, end: int) -> list[tuple[int, str]]:
     page_files = resolve_page_files(ocr_dir)
     selected = [
-        (pno, path.read_text(encoding="utf-8", errors="replace"))
-        for pno, path in page_files
-        if pno >= start and (end <= 0 or pno <= end)
+        (page_number, path.read_text(encoding="utf-8", errors="replace"))
+        for page_number, path in page_files
+        if page_number >= start and (end <= 0 or page_number <= end)
     ]
     if not selected:
         raise ClassificationError(f"파싱할 전사 페이지(.md/.vlm.txt/.ocr.txt)가 없습니다: {ocr_dir}")
     return selected
+
+
+def _resolve_confined_out_dir(root: Path, book_rel: str) -> Path:
+    content_data_root = root / "content_data"
+    if content_data_root.is_symlink():
+        raise ClassificationError(f"심볼릭 링크 content_data/ 디렉터리는 허용되지 않습니다: {content_data_root}")
+    out_dir = content_data_root / book_rel
+    if out_dir.is_symlink() or not out_dir.resolve().is_relative_to(content_data_root.resolve()):
+        raise ClassificationError(f"출력 디렉터리가 content_data/ 경계를 벗어납니다: {out_dir}")
+    return out_dir
 
 
 def build_book_content_data(
@@ -495,10 +560,10 @@ def build_book_content_data(
     track = load_track_manifest(root)
     resolved_lang = (target_lang or (track.target_lang if track else "python")).lower()
     book_name = Path(book_rel).name
-    out_dir = root / "content_data" / book_rel
+    out_dir = _resolve_confined_out_dir(root, book_rel)
     out_dir.mkdir(parents=True, exist_ok=True)
     if force and start <= 1 and end <= 0:
-        for old_txt in out_dir.glob(f"{book_name}_*.txt"):
+        for old_txt in out_dir.glob(f"{glob.escape(book_name)}_*.txt"):
             old_txt.unlink()
 
     units = parse_pages_into_units(selected_pages, target_lang=resolved_lang, cross_page_stitch=False)

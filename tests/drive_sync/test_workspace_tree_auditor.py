@@ -5,8 +5,13 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-04'
-# updated_date: '2026-12-04'
+# updated_date: '2026-12-12'
 # ---
+# [왜] fast==full 차분(DT-2)·메타모픽(MR-2) 판정 동등성, 9종 자가진단 및 부분 pull 캐시 보존을 검증한다.
+#   참고: 『유닛 테스팅 단위 테스트』 Ch.4, 『소프트웨어 아키텍처 The Hard Parts』 Ch.2, ISO 32000-1.
+# [동작] 4단 중첩·.PDF·손상·권한거부(0o000) PDF에 대한 fast/full 차분, 자가진단, 장애 주입 및 PBT를 실행한다.
+# [확인] pytest tests/drive_sync/test_workspace_tree_auditor.py 통과.
+# [한계] root 권한 실행 환경에서는 chmod 0o000 읽기 거부 검사가 자동 건너뛰어진다.
 """`workspace_tree_auditor.py` 및 CLI(`pull --missing`, `audit --tree`, `audit --self-check`) 전수 테스트."""
 from __future__ import annotations
 
@@ -379,3 +384,108 @@ def test_property_fuzz_plan_and_audit_conservation(
     )
     assert rep.matched_books + len(plan.items) == len(records)
     assert len(rep.violations) == sum(missing_flags)
+
+
+def test_differential_dt2_and_metamorphic_mr2_fast_vs_full_parity(tmp_path: Path) -> None:
+    """[Differential DT-2 + Metamorphic MR-2] fast==full 판정 동등성(4단 중첩·.PDF·손상·0o000)을 검증한다."""
+    import os
+
+    ws = tmp_path / "ws"
+    b1, sha1 = _pdf_bytes("deep_ok")
+    b2, sha2 = _pdf_bytes("upper_ext")
+    deep_dir = ws / "databases" / "contents" / "a" / "b" / "c" / "DeepOk"
+    deep_dir.mkdir(parents=True)
+    (deep_dir / "DeepOk.pdf").write_bytes(b1)
+    upper_dir = ws / "databases" / "contents" / "UpperBook"
+    upper_dir.mkdir(parents=True)
+    (upper_dir / "UpperBook.PDF").write_bytes(b2)
+    corrupt_dir = ws / "databases" / "contents" / "CorruptBook"
+    corrupt_dir.mkdir(parents=True)
+    (corrupt_dir / "CorruptBook.pdf").write_bytes(b"NOT_A_PDF_AT_ALL")
+    locked_pdf = ws / "databases" / "contents" / "LockedBook" / "LockedBook.pdf"
+    locked_pdf.parent.mkdir(parents=True)
+    locked_pdf.write_bytes(b1)
+    locked_pdf.chmod(0o000)
+
+    records = (
+        {"id": "f1", "name": "DeepOk.pdf", "sha256": sha1, "size_bytes": len(b1)},
+        {"id": "f2", "name": "UpperBook.PDF", "sha256": sha2, "size_bytes": len(b2)},
+    )
+    assigns = {"f1": "databases.sql", "f2": "databases.sql"}
+    cache_file = tmp_path / "tree_cache.json"
+
+    try:
+        full_rep = audit_workspace_book_tree(
+            TreeAuditInputs(records, ("databases.sql",), assigns, ws, fast_mode=False, cache_path=cache_file)
+        )
+        fast_rep = audit_workspace_book_tree(
+            TreeAuditInputs(records, ("databases.sql",), assigns, ws, fast_mode=True, cache_path=cache_file)
+        )
+        assert fast_rep.matched_books == full_rep.matched_books == 2
+        assert {(v.kind, v.target) for v in fast_rep.violations} == {(v.kind, v.target) for v in full_rep.violations}
+        assert any(v.kind == TreeViolationKind.CORRUPT_LOCAL_PDF for v in fast_rep.violations)
+        if os.geteuid() != 0:
+            assert any("LockedBook.pdf" in v.target for v in fast_rep.violations)
+        # fast 모드는 캐시를 쓰지 않고(persist_cache=False), full 모드는 단일 디렉터리 탐색으로 캐시를 저장한다
+        from doctree.drive_sync import workspace_sync_engine as wse
+        from doctree.drive_sync.local_corpus_auditor import ViolationCode
+
+        assert TreeViolationKind is ViolationCode
+        fresh_fast_cache = tmp_path / "fast_should_not_exist.json"
+        with patch.object(wse, "discover_local_pdfs", wraps=wse.discover_local_pdfs) as spy_discover:
+            audit_workspace_book_tree(
+                TreeAuditInputs(records, ("databases.sql",), assigns, ws, fast_mode=True, cache_path=fresh_fast_cache)
+            )
+            assert spy_discover.call_count == 1
+            assert not fresh_fast_cache.exists()
+            audit_workspace_book_tree(
+                TreeAuditInputs(records, ("databases.sql",), assigns, ws, fast_mode=False, cache_path=fresh_fast_cache)
+            )
+            assert spy_discover.call_count == 2
+            assert fresh_fast_cache.is_file()
+    finally:
+        locked_pdf.chmod(0o644)
+
+
+def test_fault_injection_partial_pull_preserves_hash_cache_in_finally(tmp_path: Path) -> None:
+    """[Fault Injection] execute_missing_pulls가 2번째 도서에서 중단되어도 1번째 성공분 해시 캐시가 finally에서 저장된다."""
+    from doctree.drive_sync.workspace_sync_engine import load_local_contents_cache
+    from doctree.drive_sync.workspace_tree_auditor import execute_missing_pulls
+    from doctree.runtime_env.boundary_errors import DriveListError
+
+    ws_pull = tmp_path / "ws_pull"
+    p1_bytes, p1_sha = _pdf_bytes("pull_one")
+    p2_bytes, p2_sha = _pdf_bytes("pull_two")
+    pull_records = (
+        {"id": "p1", "name": "PullOne.pdf", "sha256": p1_sha, "size_bytes": len(p1_bytes)},
+        {"id": "p2", "name": "PullTwo.pdf", "sha256": p2_sha, "size_bytes": len(p2_bytes)},
+    )
+    pull_assigns = {"p1": "databases.sql", "p2": "databases.sql"}
+    pull_cache = tmp_path / "pull_cache.json"
+    plan = plan_missing_pulls(pull_records, pull_assigns, options=MissingPullOptions(workspace_dir=ws_pull))
+
+    fake_drive = MagicMock()
+    call_idx = 0
+
+    def _get_media(**kwargs: Any) -> MagicMock:
+        nonlocal call_idx
+        assert "fileId" in kwargs
+        call_idx += 1
+        req = MagicMock()
+        if call_idx == 1:
+            req.execute.return_value = p1_bytes
+        else:
+            req.execute.side_effect = OSError("network dropped on 2nd book")
+        return req
+
+    fake_drive.service.files.return_value.get_media.side_effect = _get_media
+    with pytest.raises(DriveListError, match="network dropped"):
+        execute_missing_pulls(
+            fake_drive,
+            pull_records,
+            plan,
+            options=MissingPullOptions(workspace_dir=ws_pull, cache_path=pull_cache),
+        )
+    saved_cache = load_local_contents_cache(pull_cache)
+    assert any(entry.get("sha256") == p1_sha for entry in saved_cache.values())
+

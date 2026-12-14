@@ -5,8 +5,15 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-22'
-# updated_date: '2026-11-22'
+# updated_date: '2026-12-12'
 # ---
+# [왜] VLM 1차 전사본과 Apple Vision OCR 결과 사이의 광학 혼동(호모글리프·숫자·단일 한글 음절)을
+#   블록 위험도 가중치로 우선순위화해 2차 검수 프롬프트의 신호 대 잡음비를 극대화한다.
+#   참고: 『읽기 쉬운 코드』 명확한 도메인 변수명, 『Code Complete 2』 단일 책임 헬퍼 분리.
+# [동작] 입력: VLM 마크다운·OCR 텍스트 → 처리: 블록 타입별 토큰화·SequenceMatcher 정렬·광학 혼동 점수화
+#   및 쿼터 기반 상위 불일치 선택 → 출력: Disagreement 목록 및 프롬프트 텍스트.
+# [확인] pytest tests/pipeline/test_vlm_prompts.py (호모글리프·불일치 우선순위·바깥 펜스 제거·요소 파싱).
+# [한계] 프롬프트 문자열은 한국어/영어 혼용 공학 서적에 최적화되어 있다.
 """VLM 프롬프트 템플릿, 1차 전사본 vs 광학 OCR 불일치 추출·우선순위화 및 응답 파서."""
 from __future__ import annotations
 
@@ -23,9 +30,12 @@ from doctree.pipeline.vision_ocr import strip_code_line_numbers
 __all__ = [
     "CLASSIFY_PROMPT",
     "ELEMENT_NAMES",
+    "FIG_LITERAL_FIELD_RE",
+    "FIG_SKIP_FIELD_RE",
     "HINT_STYLES",
     "HINT_SUFFIX",
     "HINT_SUFFIX_NEUTRAL",
+    "LATEX_CMD_RE",
     "SELF_CORRECT_PROMPT",
     "STAGE1B_ESCALATION_PROMPT",
     "STAGE1B_SELF_CORRECT_PROMPT",
@@ -34,6 +44,7 @@ __all__ = [
     "STAGE2_STRUCTURE_TEXT_PROMPT",
     "STAGE2_VISUAL_SUPPLEMENT_NOTE",
     "TRANSCRIBE_PROMPT",
+    "TRANSLATION_FIRST_LINE_RE",
     "VERIFY_PROMPT",
     "Disagreement",
     "detect_optical_confusion",
@@ -163,21 +174,26 @@ STAGE2_SELF_CORRECT_PROMPT: Final[str] = """앞서 생성한 2단계 `.md` 문�
 
 _FENCE_LINE: Final[re.Pattern[str]] = re.compile(r"^\s*```[^\n`]*$")
 _TABLE_SEP: Final[re.Pattern[str]] = re.compile(r"^\s*\|[\s:|-]+\|\s*$")
-_FIG_LITERAL_FIELD: Final[re.Pattern[str]] = re.compile(
+FIG_LITERAL_FIELD_RE: Final[re.Pattern[str]] = re.compile(
     r"^\s*(?:caption|labels|x_axis|y_axis|legend|data)\s*:\s*(.*)$", re.IGNORECASE
 )
-_FIG_SKIP_FIELD: Final[re.Pattern[str]] = re.compile(r"^\s*(?:type|summary|description|유형|설명)\s*:", re.IGNORECASE)
+_FIG_LITERAL_FIELD = FIG_LITERAL_FIELD_RE
+FIG_SKIP_FIELD_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?:type|summary|description|유형|설명|dot)\s*:", re.IGNORECASE
+)
+_FIG_SKIP_FIELD = FIG_SKIP_FIELD_RE
 _MD_LINE_PREFIX: Final[re.Pattern[str]] = re.compile(r"^\s*(?:#{1,6}\s+|[-*+]\s+)")
-_LATEX_CMD_RE: Final[re.Pattern[str]] = re.compile(
-    r"\\(?:begin|end)\{[^}]+\}|\\(?:left|right|text|mathrm|mathbf|mathit|frac|sqrt|sum|prod|int|cdot|times)\b"
+LATEX_CMD_RE: Final[re.Pattern[str]] = re.compile(
+    r"\\(?:begin|end)\{[^}]+\}|\\(?:left|right|text|mathrm|mathbf|mathit|mathbb|operatorname|frac|sqrt|sum|prod|int|cdot|times|qquad|quad|displaystyle|textstyle|scriptstyle)\b"
 )
 _TOKEN_RE: Final[re.Pattern[str]] = re.compile(
     r"\d+(?:\.\d+)*|[A-Za-z_][A-Za-z0-9_]*|[가-힣]+|[=()\[\]{}:;,.<>+\-*/%&|^~!=?'\"\\]+"
 )
 _MEANINGFUL_SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"[=+\-*/<>!&|^%~:;()\[\]{},.]")
-_TRANSLATION_FIRST_LINE_RE: Final[re.Pattern[str]] = re.compile(
+TRANSLATION_FIRST_LINE_RE: Final[re.Pattern[str]] = re.compile(
     r"^#\s*\[?(?:Python|파이썬|R\s*->\s*Python)\s*변환", re.IGNORECASE
 )
+_TRANSLATION_FIRST_LINE_RE = TRANSLATION_FIRST_LINE_RE
 _OP_CONFUSION_CHARS: Final[frozenset[str]] = frozenset({"]", ")", "[", "(", ":", ";", "=", "-"})
 _PLACEHOLDER_VALUES: Final[frozenset[str]] = frozenset({"생략", "없음", "none", "-", "n/a"})
 _BLOCK_RISK_WEIGHTS: Final[MappingProxyType[str, float]] = MappingProxyType(
@@ -210,33 +226,33 @@ class _MdStripState:
     in_math_block: bool = False
 
 
-def _is_alpha_homoglyph(v_tok: str, o_tok: str) -> str:
-    if not (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", v_tok) and re.fullmatch(r"[A-Za-z0-9_]+", o_tok)):
+def _is_alpha_homoglyph(vlm_token: str, ocr_token: str) -> str:
+    if not (re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", vlm_token) and re.fullmatch(r"[A-Za-z0-9_]+", ocr_token)):
         return ""
-    v_h = v_tok.lower().replace("m", "rn")
-    o_h = o_tok.lower().replace("m", "rn")
-    if v_h == o_h or v_tok.replace("l", "1") == o_tok.replace("l", "1"):
+    vlm_homoglyph = vlm_token.lower().replace("m", "rn")
+    ocr_homoglyph = ocr_token.lower().replace("m", "rn")
+    if vlm_homoglyph == ocr_homoglyph or vlm_token.replace("l", "1") == ocr_token.replace("l", "1"):
         return "영문 호모글리프 혼동 주의 (m↔rn, l↔1, o↔0)"
-    return "영문 식별자 철자 혼동" if abs(len(v_tok) - len(o_tok)) <= 1 else ""
+    return "영문 식별자 철자 혼동" if abs(len(vlm_token) - len(ocr_token)) <= 1 else ""
 
 
-def _is_hangul_single_syllable_diff(v_tok: str, o_tok: str) -> str:
-    if not (re.fullmatch(r"[가-힣]+", v_tok) and re.fullmatch(r"[가-힣]+", o_tok) and len(v_tok) == len(o_tok)):
+def _is_hangul_single_syllable_diff(vlm_token: str, ocr_token: str) -> str:
+    if not (re.fullmatch(r"[가-힣]+", vlm_token) and re.fullmatch(r"[가-힣]+", ocr_token) and len(vlm_token) == len(ocr_token)):
         return ""
-    diffs = sum(1 for vc, oc in zip(v_tok, o_tok, strict=True) if vc != oc)
+    diffs = sum(1 for vc, oc in zip(vlm_token, ocr_token, strict=True) if vc != oc)
     return "한글 단일 음절(받침/모음) 광학 혼동 주의" if diffs == 1 else ""
 
 
 def detect_optical_confusion(v_span: str, o_span: str) -> str:
     """VLM 스팬과 OCR 스팬 간의 전형적인 광학 문자 인식(OCR) 혼동 패턴을 식별한다."""
-    v_tok, o_tok = v_span.strip(), o_span.strip()
-    if not v_tok or not o_tok or v_tok == o_tok:
+    vlm_token, ocr_token = v_span.strip(), o_span.strip()
+    if not vlm_token or not ocr_token or vlm_token == ocr_token:
         return ""
-    if re.fullmatch(r"\d+(?:\.\d+)?", v_tok) and re.fullmatch(r"\d+(?:\.\d+)?", o_tok):
+    if re.fullmatch(r"\d+(?:\.\d+)?", vlm_token) and re.fullmatch(r"\d+(?:\.\d+)?", ocr_token):
         return "숫자 광학 혼동 주의 (0↔8, 1↔7, 5↔6)"
-    if (v_tok in _OP_CONFUSION_CHARS or o_tok in _OP_CONFUSION_CHARS) and len(v_tok) <= 2 and len(o_tok) <= 2:
+    if (vlm_token in _OP_CONFUSION_CHARS or ocr_token in _OP_CONFUSION_CHARS) and len(vlm_token) <= 2 and len(ocr_token) <= 2:
         return "코드 기호/연산자 혼동 주의 (]↔1, :↔;, =↔-)"
-    return _is_alpha_homoglyph(v_tok, o_tok) or _is_hangul_single_syllable_diff(v_tok, o_tok)
+    return _is_alpha_homoglyph(vlm_token, ocr_token) or _is_hangul_single_syllable_diff(vlm_token, ocr_token)
 
 
 def _handle_figure_line(raw_line: str, state: _MdStripState) -> None:
@@ -245,10 +261,10 @@ def _handle_figure_line(raw_line: str, state: _MdStripState) -> None:
         return
     lit = _FIG_LITERAL_FIELD.match(raw_line)
     if lit:
-        val = lit.group(1).strip()
+        field_value = lit.group(1).strip()
         state.keep_figure_multiline = True
-        if val and val.lower() not in _PLACEHOLDER_VALUES and not val.startswith("<"):
-            state.typed_lines.append(("figure", val))
+        if field_value and field_value.lower() not in _PLACEHOLDER_VALUES and not field_value.startswith("<"):
+            state.typed_lines.append(("figure", field_value))
         return
     if state.keep_figure_multiline and raw_line.startswith(("  ", "\t", "- ")):
         item = re.sub(r"^\s*[-*]\s*", "", raw_line).strip()
@@ -267,7 +283,7 @@ def _handle_code_line(raw_line: str, state: _MdStripState) -> None:
 
 def _strip_prose_line(raw_line: str) -> str:
     cleaned = _MD_LINE_PREFIX.sub("", raw_line)
-    cleaned = _LATEX_CMD_RE.sub(" ", cleaned)
+    cleaned = LATEX_CMD_RE.sub(" ", cleaned)
     cleaned = cleaned.replace("$$", " ").replace("$", " ").replace("`", "")
     cleaned = re.sub(r"(?<!\w)(\*\*|__)(?!\w)", "", cleaned)
     return cleaned.replace("|", " ")
@@ -280,12 +296,12 @@ def _handle_prose_or_table_line(raw_line: str, state: _MdStripState) -> None:
     if "$$" in raw_line:
         state.in_math_block = not state.in_math_block
     if stripped.startswith("|") and stripped.endswith("|"):
-        btype = "table"
+        block_type = "table"
     elif state.in_math_block or "$" in raw_line:
-        btype = "formula"
+        block_type = "formula"
     else:
-        btype = "prose"
-    state.typed_lines.append((btype, _strip_prose_line(raw_line)))
+        block_type = "prose"
+    state.typed_lines.append((block_type, _strip_prose_line(raw_line)))
 
 
 def _process_strip_line(raw_line: str, state: _MdStripState) -> None:
@@ -312,8 +328,8 @@ def _tokenize_md_with_block_types(md: str) -> tuple[list[str], list[str]]:
     tokens: list[str] = []
     block_types: list[str] = []
     for block_type, line_text in state.typed_lines:
-        for tok in _TOKEN_RE.findall(line_text):
-            tokens.append(tok)
+        for token in _TOKEN_RE.findall(line_text):
+            tokens.append(token)
             block_types.append(block_type)
     return tokens, block_types
 
@@ -335,19 +351,28 @@ def _build_disagreement_for_opcode(
     spans: tuple[str, str, str, str],
     block_type: str,
 ) -> tuple[str, Disagreement] | None:
-    v_span, o_span, v_ctx, o_ctx = spans
+    v_span, o_span, vlm_context, ocr_context = spans
     if opcode == "replace":
         if v_span.replace(" ", "") == o_span.replace(" ", "") and (
             re.findall(r"[A-Za-z0-9_가-힣]+", v_span) == re.findall(r"[A-Za-z0-9_가-힣]+", o_span)
         ):
             return None
-        d = Disagreement("replace", v_span[:120], o_span[:120], v_ctx[:180], o_ctx[:180], block_type, 0.0, detect_optical_confusion(v_span, o_span))
+        disagreement = Disagreement(
+            "replace",
+            v_span[:120],
+            o_span[:120],
+            vlm_context[:180],
+            ocr_context[:180],
+            block_type,
+            0.0,
+            detect_optical_confusion(v_span, o_span),
+        )
     elif opcode == "insert":
-        d = Disagreement("ocr_only", "", o_span[:120], v_ctx[:180], o_ctx[:180], block_type)
+        disagreement = Disagreement("ocr_only", "", o_span[:120], vlm_context[:180], ocr_context[:180], block_type)
     else:
-        d = Disagreement("vlm_only", v_span[:120], "", v_ctx[:180], o_ctx[:180], block_type)
-    d.priority_score = _score_disagreement(d)
-    return d.kind, d
+        disagreement = Disagreement("vlm_only", v_span[:120], "", vlm_context[:180], ocr_context[:180], block_type)
+    disagreement.priority_score = _score_disagreement(disagreement)
+    return disagreement.kind, disagreement
 
 
 def _select_top_disagreements(
@@ -356,13 +381,13 @@ def _select_top_disagreements(
 ) -> list[Disagreement]:
     for items in by_kind.values():
         items.sort(key=lambda pair: (-pair[1].priority_score, pair[0]))
-    q_rep = max(1, int(max_items * 0.6))
-    q_ocr = max(1, int(max_items * 0.2))
-    q_vlm = max(1, max_items - q_rep - q_ocr)
+    replace_quota = max(1, int(max_items * 0.6))
+    ocr_only_quota = max(1, int(max_items * 0.2))
+    vlm_only_quota = max(1, max_items - replace_quota - ocr_only_quota)
     selected = [
-        *by_kind["replace"][:q_rep],
-        *by_kind["ocr_only"][:q_ocr],
-        *by_kind["vlm_only"][:q_vlm],
+        *by_kind["replace"][:replace_quota],
+        *by_kind["ocr_only"][:ocr_only_quota],
+        *by_kind["vlm_only"][:vlm_only_quota],
     ]
     if len(selected) < max_items:
         used = {order for order, _ in selected}
@@ -372,7 +397,7 @@ def _select_top_disagreements(
         )
         selected.extend(leftovers[: max_items - len(selected)])
     selected.sort(key=lambda pair: pair[0])
-    return [d for _, d in selected[:max_items]]
+    return [disagreement for _, disagreement in selected[:max_items]]
 
 
 def extract_disagreements(vlm_md: str, ocr_txt: str, max_items: int = 30) -> list[Disagreement]:
@@ -390,23 +415,33 @@ def extract_disagreements(vlm_md: str, ocr_txt: str, max_items: int = 30) -> lis
         combined = v_span + o_span
         if not (re.search(r"[0-9A-Za-z가-힣]", combined) or (op == "replace" and _MEANINGFUL_SYMBOL_RE.search(combined))):
             continue
-        v_ctx = " ".join(d_tokens[max(0, a0 - 3) : min(len(d_tokens), a1 + 3)])
-        o_ctx = " ".join(o_tokens[max(0, b0 - 3) : min(len(o_tokens), b1 + 3)])
-        btype = d_blocks[min(a0, len(d_blocks) - 1)] if d_blocks else "prose"
-        built = _build_disagreement_for_opcode(op, (v_span, o_span, v_ctx, o_ctx), btype)
+        vlm_context = " ".join(d_tokens[max(0, a0 - 3) : min(len(d_tokens), a1 + 3)])
+        ocr_context = " ".join(o_tokens[max(0, b0 - 3) : min(len(o_tokens), b1 + 3)])
+        block_type = d_blocks[min(a0, len(d_blocks) - 1)] if d_blocks else "prose"
+        built = _build_disagreement_for_opcode(op, (v_span, o_span, vlm_context, ocr_context), block_type)
         if built is not None:
             by_kind[built[0]].append((order, built[1]))
     return _select_top_disagreements(by_kind, max_items)
 
 
-def _format_single_disagreement(item_number: int, d: Disagreement) -> str:
-    btag = f"[{d.block_type}]" if d.block_type and d.block_type != "prose" else ""
-    hint = f" ※{d.confusion_hint}" if d.confusion_hint else ""
-    if d.kind == "replace":
-        return f'{item_number}. [교체]{btag} VLM 1차: "{d.vlm_span}" (문맥: ...{d.vlm_context}...)  <->  OCR: "{d.ocr_span}" (문맥: ...{d.ocr_context}...){hint}'
-    if d.kind == "ocr_only":
-        return f'{item_number}. [OCR에만 있음]{btag} OCR: "{d.ocr_span}" (문맥: ...{d.ocr_context}...)  <->  (VLM 1차 주변: ...{d.vlm_context}...)'
-    return f'{item_number}. [VLM 1차에만 있음]{btag} VLM 1차: "{d.vlm_span}" (문맥: ...{d.vlm_context}...)  <->  (OCR 주변: ...{d.ocr_context}...)'
+def _format_single_disagreement(item_number: int, disagreement: Disagreement) -> str:
+    block_tag = f"[{disagreement.block_type}]" if disagreement.block_type and disagreement.block_type != "prose" else ""
+    hint = f" ※{disagreement.confusion_hint}" if disagreement.confusion_hint else ""
+    if disagreement.kind == "replace":
+        return (
+            f'{item_number}. [교체]{block_tag} VLM 1차: "{disagreement.vlm_span}" '
+            f'(문맥: ...{disagreement.vlm_context}...)  <->  OCR: "{disagreement.ocr_span}" '
+            f"(문맥: ...{disagreement.ocr_context}...){hint}"
+        )
+    if disagreement.kind == "ocr_only":
+        return (
+            f'{item_number}. [OCR에만 있음]{block_tag} OCR: "{disagreement.ocr_span}" '
+            f"(문맥: ...{disagreement.ocr_context}...)  <->  (VLM 1차 주변: ...{disagreement.vlm_context}...)"
+        )
+    return (
+        f'{item_number}. [VLM 1차에만 있음]{block_tag} VLM 1차: "{disagreement.vlm_span}" '
+        f"(문맥: ...{disagreement.vlm_context}...)  <->  (OCR 주변: ...{disagreement.ocr_context}...)"
+    )
 
 
 def format_disagreements(diffs: Sequence[Disagreement]) -> str:

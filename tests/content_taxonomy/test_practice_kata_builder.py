@@ -5,8 +5,12 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] content_data 및 섹션 IR 기반 실습 Kata 생성·백필·검증 계약과 심링크 탈출 방지를 검증한다.
+# [동작] 단위·통합·Hypothesis 테스트로 언어 해석·DOT SVG·PITFALLS 백필·CLI 동작을 단언한다.
+# [확인] pytest tests/content_taxonomy/test_practice_kata_builder.py 통과.
+# [한계] 실제 컴파일러·런타임 실행은 각 트랙의 scripts/run.sh·test.sh 검증에 위임한다.
 """중간 결과물(content_data/) 기반 실습·테스트 프레임워크 빌더(practice_kata_builder.py) 및 `doctree practice` CLI 테스트."""
 from __future__ import annotations
 
@@ -34,7 +38,7 @@ from doctree.content_taxonomy.practice_kata_builder import (
     verify_practice_katas,
 )
 from doctree.doctree_cli import command_dispatcher as cli
-from doctree.pdf_threat_audit.pdf_page_ingestor import parse_pdf_to_content_data
+from doctree.pipeline.pdf_page_ingestor import parse_pdf_to_content_data
 from doctree.runtime_env.boundary_errors import ClassificationError
 
 
@@ -396,7 +400,9 @@ def test_build_practice_katas_from_ir_items_and_track_manifest(tmp_path: Path) -
     assert (res.kata_dirs[1] / "main.sql").is_file()
     assert "any 사용 지양" in (res.kata_dirs[0] / "PITFALLS.md").read_text(encoding="utf-8")
 
-    # CLI `doctree practice` on IR `.txt` directories (nested content_data/<book> & flat content_data/*.txt)
+
+def test_cli_practice_builds_from_nested_and_flat_ir_txt_dirs(tmp_path: Path) -> None:
+    """CLI `doctree practice`가 중첩 `content_data/<book>` 및 평면 `content_data/*.txt` IR을 빌드한다."""
     ir_proj = tmp_path / "ir_cli_proj"
     ir_book = ir_proj / "content_data" / "BookTxt"
     ir_book.mkdir(parents=True)
@@ -418,5 +424,75 @@ def test_build_practice_katas_from_ir_items_and_track_manifest(tmp_path: Path) -
     )
     assert cli.main(["practice", str(flat_proj), "--dot-bin", "nonexistent_dot"]) == 0
     assert any((flat_proj / "practice" / "content_data").rglob("main.py"))
+
+    # index.json 비-리스트 pages 거부(:244) 및 외부 심링크 md_file 격리 거부(:332)
+    bad_idx_dir = tmp_path / "bad_pages_book"
+    bad_idx_dir.mkdir()
+    (bad_idx_dir / "index.json").write_text('{"pages": "not-a-list"}', encoding="utf-8")
+    with pytest.raises(ClassificationError, match="pages 목록"):
+        build_practice_katas(bad_idx_dir)
+
+    sym_book = tmp_path / "sym_book"
+    sym_book.mkdir()
+    outside_md = tmp_path / "secret_outside.md"
+    outside_md.write_text("# SECRET_OUTSIDE\n", encoding="utf-8")
+    (sym_book / "escape.md").symlink_to(outside_md)
+    (sym_book / "index.json").write_text(
+        '{"pages": [{"page": 1, "md_file": "escape.md"}]}',
+        encoding="utf-8",
+    )
+    res_sym = build_practice_katas(sym_book, dot_bin="nonexistent_dot")
+    assert "SECRET_OUTSIDE" not in (res_sym.kata_dirs[0] / "README.md").read_text(encoding="utf-8")
+
+
+def test_r5_practice_kata_blocks_code_injection_and_symlink_write_escape(tmp_path: Path) -> None:
+    """[Round 5 보안 회귀] content_name 개행 코드 인젝션·플레이스홀더 연쇄 치환 및 practice/ 심링크 쓰기 탈출을 차단한다."""
+    import subprocess
+    import sys
+
+    from doctree.content_taxonomy.practice_kata_builder import backfill_practice_pitfalls
+
+    rce_proof = tmp_path / "kata_rce.txt"
+    evil_book_name = f"Book\nimport pathlib; pathlib.Path({str(rce_proof)!r}).write_text('PWNED_KATA')\n# {{ref_code}}"
+    proj = tmp_path / "handcrafted-python"
+    evil_content = proj / "content_data" / evil_book_name
+    evil_content.mkdir(parents=True)
+    (evil_content / "index.json").write_text(
+        json.dumps({"pages": [{"page": 1, "md_file": "p1.txt"}]}),
+        encoding="utf-8",
+    )
+
+    built = build_practice_katas(evil_content, dot_bin="nonexistent_dot")
+    kata_dir = built.kata_dirs[0]
+    test_py = kata_dir / "test.py"
+    run_proc = subprocess.run([sys.executable, "-B", str(test_py)], capture_output=True, text=True, check=False)
+    assert run_proc.returncode == 0
+    assert not rce_proof.exists()
+    assert "{ref_code}" in test_py.read_text(encoding="utf-8")
+
+    # practice/ 심링크 및 하위 파일 심링크 쓰기 탈출 차단
+    outside_prac = tmp_path / "outside_prac"
+    outside_prac.mkdir()
+    sym_proj = tmp_path / "proj_kata_sym"
+    safe_content = sym_proj / "content_data" / "SafeBook"
+    safe_content.mkdir(parents=True)
+    (safe_content / "index.json").write_text(
+        json.dumps({"pages": [{"page": 1, "md_file": "p1.txt"}]}),
+        encoding="utf-8",
+    )
+    (sym_proj / "practice").symlink_to(outside_prac)
+    with pytest.raises(ClassificationError, match="심볼릭 링크 practice"):
+        build_practice_katas(safe_content, dot_bin="nonexistent_dot")
+    with pytest.raises(ClassificationError, match="심볼릭 링크 practice"):
+        backfill_practice_pitfalls(sym_proj)
+    assert list(outside_prac.iterdir()) == []
+
+    (sym_proj / "practice").unlink()
+    (sym_proj / "practice").mkdir()
+    (sym_proj / "practice" / "SafeBook").symlink_to(outside_prac)
+    with pytest.raises(ClassificationError, match="심볼릭 링크 출력 경로"):
+        build_practice_katas(safe_content, dot_bin="nonexistent_dot")
+    assert list(outside_prac.iterdir()) == []
+
 
 

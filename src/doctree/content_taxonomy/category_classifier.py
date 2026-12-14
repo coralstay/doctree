@@ -5,8 +5,16 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] 고정 분류 트리(category_tree.yaml)와 영속 파일 ID 배정표(content_category_map.yaml)를
+#   엄격 검증하여 NFD/NFC 중복 이름·중복 ID·미등록 세부분야 매핑을 차단한다.
+#   참고: 『오브젝트』 불변 값 객체·역할 책임, 『읽기 쉬운 코드』 명확한 검증 흐름,
+#   『Code Complete 2』 입력 경계 검사, Unicode UAX #15 NFC (https://unicode.org/reports/tr15/).
+# [동작] 입력: category_tree.yaml·content_category_map.yaml·드라이브 레코드 → 처리: 스키마/유일성(NFC)/리프 ID 검증 후
+#   파일 ID 기준 분류(strict 모드 시 미분류 거부) → 출력: ClassificationCatalog 및 ClassificationResult.
+# [확인] pytest tests/content_taxonomy/test_category_classifier.py (NFD/NFC 중복 거부·strict 실패·Hypothesis).
+# [한계] 파일 제목·폴더명 기반 자동 추론은 의도적으로 수행하지 않으며 명시적 file_id 배정만 인정한다.
 """Validate the fixed taxonomy and classify Drive files by their persistent IDs.
 
 Names and folder paths are metadata only. A file receives a category exclusively
@@ -19,7 +27,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from doctree.runtime_env.boundary_errors import ClassificationError
-from doctree.runtime_env.layout_profile_store import (
+from doctree.runtime_env.workspace_settings import PathLike, normalize_nfc
+from doctree.runtime_env.yaml_schema import (
     read_strict_yaml,
     validate_identifier,
     validate_list,
@@ -28,7 +37,6 @@ from doctree.runtime_env.layout_profile_store import (
     validate_schema_version_one,
     validate_unique_item,
 )
-from doctree.runtime_env.workspace_settings import PathLike, normalize_nfc
 
 __all__ = [
     "Category",
@@ -118,7 +126,7 @@ def _parse_subcategories(
         child_id = validate_identifier(child["id"], f"{child_location}.id", error_message=_NODE_ID_ERROR)
         child_name = validate_nonempty_str(child["name"], f"{child_location}.name", normalize=False)
         validate_unique_item(child_id, all_node_ids, f"{child_location}.id")
-        validate_unique_item(child_name, sibling_names, f"{child_location}.name")
+        validate_unique_item(normalize_nfc(child_name), sibling_names, f"{child_location}.name")
         leaf_ids.add(child_id)
         subcategories.append(Subcategory(id=child_id, name=child_name))
     return tuple(subcategories)
@@ -137,7 +145,7 @@ def _parse_category_tree(category_tree_path: PathLike) -> tuple[tuple[Category, 
         category_id = validate_identifier(item["id"], f"{location}.id", error_message=_NODE_ID_ERROR)
         name = validate_nonempty_str(item["name"], f"{location}.name", normalize=False)
         validate_unique_item(category_id, all_node_ids, f"{location}.id")
-        validate_unique_item(name, root_names, f"{location}.name")
+        validate_unique_item(normalize_nfc(name), root_names, f"{location}.name")
 
         raw_subcategories = validate_list(item["subcategories"], f"{location}.subcategories", nonempty=True)
         subcategories = _parse_subcategories(raw_subcategories, location, all_node_ids, leaf_ids)
@@ -160,7 +168,7 @@ def _parse_content_assignments(  # ---- 3
         file_id = validate_nonempty_str(item["file_id"], f"{location}.file_id", normalize=False)
         title = validate_nonempty_str(item["title"], f"{location}.title", normalize=False)
         category_id = validate_identifier(item["category_id"], f"{location}.category_id", error_message=_NODE_ID_ERROR)
-        validate_unique_item(file_id, file_ids, f"{location}.file_id", duplicate_label="중복 파일 ID")
+        validate_unique_item(normalize_nfc(file_id), file_ids, f"{location}.file_id", duplicate_label="중복 파일 ID")
         if category_id not in leaf_ids:
             raise ClassificationError(
                 f"{location}.category_id: 등록된 세부분야 ID가 아닙니다: {category_id!r}"
@@ -193,7 +201,7 @@ def classify_records(  # ---- 5
             raise ClassificationError(f"{location}: 객체여야 합니다.")
         file_id = validate_nonempty_str(record.get("id"), f"{location}.id", normalize=False)
         validate_nonempty_str(record.get("name"), f"{location}.name", normalize=False)
-        validate_unique_item(file_id, file_ids, f"{location}.id", duplicate_label="중복 파일 ID")
+        validate_unique_item(normalize_nfc(file_id), file_ids, f"{location}.id", duplicate_label="중복 파일 ID")
         contents.append(
             ClassifiedContent(record=dict(record), category_id=by_file_id.get(normalize_nfc(file_id)))
         )
@@ -208,7 +216,7 @@ def classify_records(  # ---- 5
 # ======== 노트 ========
 # 1 스키마 공통 로더
 #   설명: 분류 트리와 배정표 두 YAML이 같은 읽기·검증 경로(중복 키 금지, schema_version==1)를 쓴다. categories만 비어 있으면 안 된다.
-#   관련: src/doctree/runtime_env/layout_profile_store.py (read_strict_yaml)
+#   관련: src/doctree/runtime_env/yaml_schema.py (read_strict_yaml)
 # 2 고정 분류 트리 파싱
 #   설명: 대분야 id와 세부분야 id는 하나의 id 공간에서 유일해야 하고, 같은 부모 아래 이름도 겹치면 안 된다. 세부분야(leaf) id 집합을 배정표 검증에 넘긴다.
 #   관련: config/category_tree.yaml, backlog/decisions/decision-3

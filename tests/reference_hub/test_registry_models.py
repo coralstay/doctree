@@ -5,10 +5,11 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-10'
-# updated_date: '2026-12-11'
+# updated_date: '2026-12-12'
 # ---
 # [왜] 권수 하드코딩 없이 doctree SSOT 포인터(category_tree·content_category_map·local_corpus_map·snapshots)가
-#   동적으로 로드·결합되고 임의 유니코드 입력에서도 결정성·보존 법칙·트랙 경계 정합성을 유지함을 보장한다.
+#   동적으로 로드·결합되고 임의 유니코드 입력에서도 결정성·보존 법칙·트랙 경계 정합성·변이 내성을 유지함을 보장한다.
+#   참고: 『유닛 테스팅 단위 테스트』 Ch.4, ISO/IEC/IEEE 29119-4:2021, Papadakis et al. (2019).
 # [동작] 격리 픽스처, 실제 freeride/references/registry.yaml 검증 및 Hypothesis 유니코드 프로퍼티 테스트를 실행한다.
 # [확인] pytest tests/reference_hub/test_registry_models.py --cov=doctree.reference_hub.registry_models --cov-branch 100% 통과.
 # [한계] 비공개 Drive file_id와 web_view_link는 공개 모델에 노출하지 않는다.
@@ -34,6 +35,7 @@ from doctree.reference_hub import (
     load_registry,
     resolve_item_bindings,
 )
+from doctree.runtime_env.boundary_errors import ClassificationError
 
 _OVERLAY = """# Verified
 | 001 | SQL 활용 | **SQL Cookbook**<br>↳ SQL Cookbook | `9791162245125` | 2022 | `abcdef012345` |
@@ -180,9 +182,15 @@ def test_registry_models_dynamic_pointers_and_edge_cases(tmp_path: Path) -> None
     assert len(cats) == 2
     assert len(items) == 3  # 2 drive + 1 local contents (opensource kind skipped)
     assert items[0].identifier == "9791162245125"
+    assert (items[0].category_name, items[0].subcategory_name) == ("데이터베이스", "SQL 활용")
+    assert (items[2].category_name, items[2].subcategory_name) == ("데이터베이스", "SQL 활용")
 
     bindings, unmapped_cats, unmapped_items = resolve_item_bindings(registry, cats, items)
     assert len(bindings) == 2
+    assert all(
+        [s.slug for s in b.sources] == ["postgres"] and [std.id for std in b.standards] == ["iso-sql"]
+        for b in bindings
+    )
     assert unmapped_cats == ["databases.unmapped"]
     assert len(unmapped_items) == 1
 
@@ -374,3 +382,344 @@ def test_property_registry_models_unicode_conservation_and_track_partition(
         assert len(bindings) + len(unmapped_items) == len(items)
         assert unmapped_cats == ["cat.unmapped"]
         assert resolve_item_bindings(reg1, cats, items) == (bindings, unmapped_cats, unmapped_items)
+
+
+@pytest.mark.unit
+def test_registry_security_guards_duplicate_ids_and_differential_oracle(tmp_path: Path) -> None:
+    """포인터 탈출 차단, 중복 slug/standard ID 거부, 비-심링크 current 충돌, 손상 스냅샷 및 차분(DT-3) 검증."""
+    import doctree.reference_hub as ref_hub
+
+    assert "load_registry" in dir(ref_hub)
+    with pytest.raises(AttributeError):
+        _ = ref_hub.__getattr__("no_such_exported_symbol")
+
+    ws = tmp_path / "freeride"
+    reg_path = _write_doctree_fixture(ws)
+
+    # 1) 워크스페이스 외부 포인터 탈출 차단
+    escape_reg = ws / "references" / "escape.yaml"
+    raw = yaml.safe_load(reg_path.read_text(encoding="utf-8"))
+    raw["doctree_pointers"]["category_tree"] = "../../etc/passwd"
+    escape_reg.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    escape_obj = load_registry(escape_reg)
+    with pytest.raises(ValueError, match="외부로 이탈"):
+        load_doctree_catalog(ws, escape_obj.pointers)
+
+    # 2) 중복 slug 및 중복 standard.id 거부
+    dup_slug_reg = tmp_path / "dup_slug.yaml"
+    dup_raw = yaml.safe_load(reg_path.read_text(encoding="utf-8"))
+    dup_raw["sources"].append(dict(dup_raw["sources"][0]))
+    dup_slug_reg.write_text(yaml.safe_dump(dup_raw, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(ValueError, match="중복 소스 슬러그"):
+        load_registry(dup_slug_reg)
+
+    dup_std_reg = tmp_path / "dup_std.yaml"
+    dup_std_raw = yaml.safe_load(reg_path.read_text(encoding="utf-8"))
+    dup_std_raw["standards"].append(dict(dup_std_raw["standards"][0]))
+    dup_std_reg.write_text(yaml.safe_dump(dup_std_raw, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(ValueError, match="중복 표준 ID"):
+        load_registry(dup_std_reg)
+
+    # 3) 비-심볼릭링크 디렉터리 current 충돌 -> (None, False)
+    store = ws / ".opensource"
+    (store / "real_dir" / "current").mkdir(parents=True)
+    assert inspect_installed_version(store, "real_dir") == (None, False)
+
+    # 4) 손상 스냅샷 JSON·비객체 스냅샷 fail-closed 차단 + DT-3 순수 YAML 참조 오라클 차분 검증
+    snaps = ws / "doctree" / "snapshots"
+    (snaps / "2026-12-30.json").mkdir()  # 디렉터리는 무시
+    (snaps / "2026-12-31.json").write_text("{corrupt", encoding="utf-8")
+    reg_obj = load_registry(reg_path)
+    with pytest.raises(ClassificationError, match="스냅샷 JSON"):
+        load_doctree_catalog(ws, reg_obj.pointers)
+
+    (snaps / "2026-12-31.json").write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+    with pytest.raises(ClassificationError, match="스냅샷 형식"):
+        load_doctree_catalog(ws, reg_obj.pointers)
+
+    (snaps / "2026-12-31.json").write_text(json.dumps({"records": []}), encoding="utf-8")
+    cats, items, snap_name = load_doctree_catalog(ws, reg_obj.pointers)
+    assert snap_name == "2026-12-31.json"
+    assert len(cats) >= 1
+
+    # DT-3: 순수 YAML 파싱 참조 오라클과 아이템 ID·카테고리 집합이 100% 일치
+    raw_content = yaml.safe_load((ws / "doctree" / "config" / "content_category_map.yaml").read_text(encoding="utf-8"))
+    raw_local = yaml.safe_load((ws / "doctree" / "config" / "local_corpus_map.yaml").read_text(encoding="utf-8"))
+    expected_titles = {
+        *(entry["title"] for entry in raw_content["contents"]),
+        *(entry["slug"] for entry in raw_local["corpora"] if entry["kind"] == "contents"),
+    }
+    assert {item.title for item in items} == expected_titles
+
+
+@pytest.mark.unit
+def test_registry_models_cwe22_confinement_and_null_yaml_guards(tmp_path: Path) -> None:
+    """[CWE-22 + null YAML 회귀] 탈출 store_root/book_store_root/slug, 외부 심링크, null 목록/매핑을 모두 차단한다."""
+    ws = tmp_path / "freeride"
+    reg_path = _write_doctree_fixture(ws)
+    base_raw = yaml.safe_load(reg_path.read_text(encoding="utf-8"))
+
+    # 1) store_root / book_store_root 탈출·절대경로·역슬래시·제어문자·비문자열 차단
+    for field, bad_val in (
+        ("store_root", "../../outside_store"),
+        ("store_root", "/tmp/abs_store"),
+        ("store_root", "dir\\sub"),
+        ("store_root", "dir\x00sub"),
+        ("store_root", 123),
+        ("book_store_root", "../outside_books"),
+    ):
+        raw = {**base_raw, field: bad_val}
+        p = tmp_path / f"bad_{field}_{abs(hash(str(bad_val)))}.yaml"
+        p.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+        with pytest.raises(ClassificationError, match="경로"):
+            load_registry(p)
+
+    # 2) slug 경로 탈출('..', 'a/b', 비문자열) 차단
+    for bad_slug in ("..", ".", "a/b", "a\\b", 123):
+        raw = {**base_raw, "sources": [{**base_raw["sources"][0], "slug": bad_slug}]}
+        p = tmp_path / f"bad_slug_{abs(hash(str(bad_slug)))}.yaml"
+        p.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+        with pytest.raises(ClassificationError, match="슬러그"):
+            load_registry(p)
+
+    # 3) null 시퀀스·비매핑 섹션 차단 (TypeError 방지)
+    for bad_patch in (
+        {"sources": None},
+        {"standards": None},
+        {"category_rules": None},
+        {"sources": "not-a-list"},
+        {"doctree_pointers": None},
+    ):
+        raw = {**base_raw, **bad_patch}
+        p = tmp_path / f"bad_null_{next(iter(bad_patch))}_{type(next(iter(bad_patch.values()))).__name__}.yaml"
+        p.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+        with pytest.raises(ClassificationError):
+            load_registry(p)
+
+    # 4) 심볼릭 링크를 통한 store_root 및 slug 탈출 차단
+    outside = tmp_path / "outside_dir"
+    outside.mkdir()
+    ws_sym = tmp_path / "ws_sym"
+    ws_sym.mkdir()
+    (ws_sym / ".opensource").symlink_to(outside)
+    reg_obj = load_registry(reg_path)
+    with pytest.raises(ClassificationError, match="외부로 이탈"):
+        reg_obj.store_root_for(ws_sym, reg_obj.sources[0])
+
+    store_sym = tmp_path / "store_sym"
+    store_sym.mkdir()
+    (store_sym / "escaped").symlink_to(outside)
+    with pytest.raises(ClassificationError, match="이탈"):
+        inspect_installed_version(store_sym, "escaped")
+
+    # 5) ReferenceRegistry.category_rules는 불변 MappingProxyType이며 직접 변이가 차단된다
+    with pytest.raises(TypeError):
+        reg_obj.category_rules["MUTATED"] = ((), ())  # type: ignore[index]
+
+    # 6) safe_version_dirname 및 resolve_confined_package_dir 단일 원천 동작 검증
+    from doctree.reference_hub.registry_models import resolve_confined_package_dir, safe_version_dirname
+
+    assert safe_version_dirname("current") == "v-current"
+    assert safe_version_dirname("v1.2.3") == "v1.2.3"
+    for bad_slug in ("../evil", "slug/sub", ""):
+        with pytest.raises(ClassificationError):
+            resolve_confined_package_dir(store_sym, bad_slug)
+
+
+@pytest.mark.unit
+def test_registry_models_direct_dict_freezing_and_empty_version_fallback() -> None:
+    """ReferenceRegistry 직접 dict 입력 동결(__post_init__) 및 빈 정제 버전명의 SHA-256 폴백 분기를 검증한다."""
+    from types import MappingProxyType
+
+    from doctree.reference_hub.registry_models import DoctreePointers, ReferenceRegistry, safe_version_dirname
+
+    empty_fallback = safe_version_dirname("")
+    dot_fallback = safe_version_dirname(".")
+    assert empty_fallback.startswith("v-") and len(empty_fallback) == 14
+    assert dot_fallback.startswith("v-") and len(dot_fallback) == 14
+    assert safe_version_dirname(".") == dot_fallback and empty_fallback != dot_fallback
+
+    mutable_rules = {"databases.sql": (("postgres",), ("iso-sql",))}
+    direct_registry = ReferenceRegistry(
+        schema_version=2,
+        store_root=".opensource",
+        pointers=DoctreePointers(
+            category_tree="doctree/config/category_tree.yaml",
+            content_category_map="doctree/config/content_category_map.yaml",
+            local_corpus_map="doctree/config/local_corpus_map.yaml",
+            snapshots_dir="doctree/snapshots",
+            verified_catalog_overlay="doctree/docs/VERIFIED_LIBRARY_CATALOG.md",
+        ),
+        description="direct",
+        sources=(),
+        standards=(),
+        category_rules=mutable_rules,
+    )
+    mutable_rules["mutated"] = ((), ())
+    assert isinstance(direct_registry.category_rules, MappingProxyType)
+    assert "mutated" not in direct_registry.category_rules
+    with pytest.raises(TypeError):
+        direct_registry.category_rules["x"] = ((), ())  # type: ignore[index]
+
+
+@pytest.mark.unit
+def test_registry_models_hash_only_overlay_missing_node_fallback_and_version_cap(tmp_path: Path) -> None:
+    """[ISO 29119-4 결함 마스킹·GD-17 회귀] 제목 불일치 해시 전용 오버레이 조회, 미등록 노드 폴백 및 128자 버전 상한을 검증한다."""
+    from doctree.reference_hub.registry_models import safe_version_dirname
+
+    # 1) GD-17: 128자 초과 버전 문자열은 정확히 128자로 절단된다 ([:128] vs [:127]/[:129] 변이 킬)
+    long_version = "v" + ("9" * 150)
+    capped = safe_version_dirname(long_version)
+    assert len(capped) == 128
+    assert capped == "v" + ("9" * 127)
+
+    # 2) 해시 전용 오버레이 매칭(제목 의도적 불일치 -> sha256[:12] vs [:11]/[:13] 변이 킬) + 미등록 노드 category_id 폴백
+    ws = tmp_path / "hash_only_ws"
+    reg_path = _write_doctree_fixture(ws)
+    (ws / "doctree" / "docs" / "VERIFIED_LIBRARY_CATALOG.md").write_text(
+        "| 001 | SQL 활용 | **Completely Different Overlay Title**<br>↳ Other | `9791162245125` | 2022 | `abcdef012345` |\n",
+        encoding="utf-8",
+    )
+    (ws / "doctree" / "config" / "content_category_map.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "contents": [
+                    {"file_id": "fid-1", "title": "SQL Cookbook", "category_id": "databases.sql"},
+                    {"file_id": "fid-ghost", "title": "Orphan Drive Book", "category_id": "ghost.cat"},
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    (ws / "doctree" / "config" / "local_corpus_map.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "corpora": [
+                    {
+                        "id": "contents:ghost/orphan-note",
+                        "kind": "contents",
+                        "track": "ghost",
+                        "slug": "orphan-note",
+                        "category_id": "ghost.cat",
+                    }
+                ],
+            },
+            allow_unicode=True,
+        ),
+        encoding="utf-8",
+    )
+    reg = load_registry(reg_path)
+    _, items, _ = load_doctree_catalog(ws, reg.pointers)
+    by_title = {item.title: item for item in items}
+    assert by_title["SQL Cookbook"].identifier == "9791162245125"
+    assert by_title["Orphan Drive Book"].category_name == "ghost.cat"
+    assert by_title["Orphan Drive Book"].subcategory_name == "ghost.cat"
+    assert by_title["orphan-note"].category_name == "ghost.cat"
+    assert by_title["orphan-note"].subcategory_name == "ghost.cat"
+
+
+@pytest.mark.unit
+def test_registry_models_round5_symlink_escape_bak_quarantine_and_url_guards(tmp_path: Path) -> None:
+    """[Round 5 CWE-22/59/79 회귀] current 외부 심링크, 스냅샷 심링크, local_path 순회, *.bak 격리, URL/upstream_repo 검증을 확인한다."""
+    ws = tmp_path / "r5_ws"
+    reg_path = _write_doctree_fixture(ws)
+    store = ws / ".opensource"
+
+    # 1) current -> 외부 절대경로 / .. / 중첩 / 심링크 버전 디렉터리 모두 (None, False)
+    outside_dir = tmp_path / "outside_host_dir"
+    outside_dir.mkdir()
+    for slug, target in (
+        ("abs-escape", str(outside_dir)),
+        ("dotdot-escape", ".."),
+        ("nested-escape", "sub/v1"),
+    ):
+        (store / slug).mkdir(parents=True)
+        (store / slug / "current").symlink_to(target)
+        assert inspect_installed_version(store, slug) == (None, False)
+
+    (store / "symver").mkdir(parents=True)
+    (store / "symver" / "v1").symlink_to(".")
+    (store / "symver" / "current").symlink_to("v1")
+    assert inspect_installed_version(store, "symver") == (None, False)
+
+    # 2) find_track_path_mismatches: .opensource/../.book-sources/... 접두사 우회 차단
+    raw = yaml.safe_load(reg_path.read_text(encoding="utf-8"))
+    raw["sources"][0]["local_path"] = ".opensource/../.book-sources/evil/current"
+    trav_reg_path = tmp_path / "trav_local_path.yaml"
+    trav_reg_path.write_text(yaml.safe_dump(raw, allow_unicode=True), encoding="utf-8")
+    assert find_track_path_mismatches(load_registry(trav_reg_path)) == [
+        "postgres:external_ref!=.opensource/../.book-sources/evil/current"
+    ]
+
+    # 3) 스냅샷 심링크 탈출 차단
+    outside_snap = tmp_path / "outside_snapshot.json"
+    outside_snap.write_text(json.dumps({"records": []}), encoding="utf-8")
+    (ws / "doctree" / "snapshots" / "2099-01-01.json").symlink_to(outside_snap)
+    reg_obj = load_registry(reg_path)
+    with pytest.raises(ClassificationError, match="스냅샷 심볼릭 링크"):
+        load_doctree_catalog(ws, reg_obj.pointers)
+    (ws / "doctree" / "snapshots" / "2099-01-01.json").unlink()
+
+    # 4) *.bak 격리 포인터 차단 (직접 경로 및 심링크 해소 경로)
+    bak_raw = yaml.safe_load(reg_path.read_text(encoding="utf-8"))
+    bak_raw["doctree_pointers"]["category_tree"] = "doctree/config/category_tree.yaml.bak"
+    bak_reg = tmp_path / "bak_ptr.yaml"
+    bak_reg.write_text(yaml.safe_dump(bak_raw, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(ClassificationError, match=r"\*\.bak"):
+        load_doctree_catalog(ws, load_registry(bak_reg).pointers)
+
+    (ws / "doctree" / "config" / "secret.bak").write_text("categories: []\n", encoding="utf-8")
+    (ws / "doctree" / "config" / "alias_to_bak.yaml").symlink_to("secret.bak")
+    sym_bak_raw = yaml.safe_load(reg_path.read_text(encoding="utf-8"))
+    sym_bak_raw["doctree_pointers"]["category_tree"] = "doctree/config/alias_to_bak.yaml"
+    sym_bak_reg = tmp_path / "sym_bak_ptr.yaml"
+    sym_bak_reg.write_text(yaml.safe_dump(sym_bak_raw, allow_unicode=True), encoding="utf-8")
+    with pytest.raises(ClassificationError, match=r"\*\.bak"):
+        load_doctree_catalog(ws, load_registry(sym_bak_reg).pointers)
+
+
+@pytest.mark.unit
+def test_registry_models_round5_upstream_repo_and_url_validation(tmp_path: Path) -> None:
+    """[Round 5 CWE-22/79 회귀] upstream_repo 경로 순회 및 비-HTTPS/javascript:/괄호 포함 URL 거부를 검증한다."""
+    ws = tmp_path / "r5_url_ws"
+    reg_path = _write_doctree_fixture(ws)
+    for bad_repo in ("../../user?", "org/..", "singleonly"):
+        bad_r = yaml.safe_load(reg_path.read_text(encoding="utf-8"))
+        bad_r["sources"][0]["upstream_repo"] = bad_repo
+        p = tmp_path / f"bad_repo_{abs(hash(bad_repo))}.yaml"
+        p.write_text(yaml.safe_dump(bad_r, allow_unicode=True), encoding="utf-8")
+        with pytest.raises(ClassificationError, match="upstream_repo"):
+            load_registry(p)
+
+    for bad_url in (
+        "javascript:alert(1)",
+        "http://example.com/insecure",
+        "https://example.com/a(b)",
+        "https://example.com:99999/bad",
+        "https://user:pass@example.com/cred",
+    ):
+        bad_u = yaml.safe_load(reg_path.read_text(encoding="utf-8"))
+        bad_u["sources"][0]["upstream_url"] = bad_url
+        p = tmp_path / f"bad_url_{abs(hash(bad_url))}.yaml"
+        p.write_text(yaml.safe_dump(bad_u, allow_unicode=True), encoding="utf-8")
+        with pytest.raises(ClassificationError, match="URL"):
+            load_registry(p)
+
+    # Round 5b 변이 회귀: 포트 0 차단 vs 포트 1 허용, _validate_upstream_repo, _is_confined_track_local_path
+    from doctree.reference_hub import registry_models as rm
+
+    assert rm._validate_upstream_repo(None, "demo") is None  # noqa: SLF001
+    assert rm._validate_upstream_repo("org/repo", "demo") == "org/repo"  # noqa: SLF001
+    assert rm._validate_registry_url("https://example.com:1/ok", "u") == "https://example.com:1/ok"  # noqa: SLF001
+    with pytest.raises(ClassificationError, match="URL"):
+        rm._validate_registry_url("https://example.com:0/bad", "u")  # noqa: SLF001
+    for bad_local in ("", ".opensource/\x07bad", ".opensource\\evil", "/etc/passwd"):
+        assert rm._is_confined_track_local_path(bad_local, ".opensource") is False  # noqa: SLF001
+    assert rm._is_confined_track_local_path(".opensource/pg/current", ".opensource") is True  # noqa: SLF001
+
+
+
+

@@ -14,8 +14,10 @@
 """프로젝트 뼈대 초기화(`project_resetter.py` 및 `doctree scaffold --reset`) 단위·통합·E2E 테스트."""
 from __future__ import annotations
 
+import hashlib
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -26,6 +28,7 @@ import pytest
 import yaml
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, invariant, rule, run_state_machine_as_test
 from rich.console import Console
 
 from doctree import runtime_env
@@ -257,7 +260,7 @@ def test_cli_scaffold_reset_flags_and_subprocess_e2e(tmp_path: Path) -> None:
 
     buf = io.StringIO()
     test_console = Console(file=buf, width=120, force_terminal=False, color_system=None)
-    with patch.object(cli, "console", test_console):
+    with patch.object(cli, "console", test_console), patch.object(cli, "error_console", test_console):
         # 상호 배타 플래그 오류 검증
         assert cli.main(["scaffold", "handcrafted", str(proj), "--check", "--reset"]) == 1
         assert "--check와 --reset은 함께 사용할 수 없습니다" in buf.getvalue()
@@ -398,3 +401,184 @@ def test_property_resetter_preserves_book_and_oss_symlinks_and_is_idempotent(
         plan2 = apply_scaffold_reset("handcrafted", track, options=opts)
         assert plan2.removed_paths == ()
         assert _snapshot_tree(track) == state_after_1
+
+
+class _ProjectScaffoldResetStateMachine(RuleBasedStateMachine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.root = Path(tempfile.mkdtemp())
+        self.ws = self.root / "ws"
+        self.track = self.ws / "demo-track"
+        self.track.mkdir(parents=True)
+        self.expected_pdfs: dict[str, str] = {}
+        self.seq = 0
+        apply_scaffold_reset("handcrafted", self.track, options=ScaffoldResetOptions(workspace_dir=self.ws))
+
+    def teardown(self) -> None:
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    @rule()
+    def rule_add_original_pdf(self) -> None:
+        self.seq += 1
+        book = f"Book_{self.seq}"
+        pdf_dir = self.track / "contents" / book
+        pdf_dir.mkdir(parents=True, exist_ok=True)
+        payload = f"%PDF-1.4\ncontent-{self.seq}\n%%EOF\n".encode()
+        (pdf_dir / f"{book}.pdf").write_bytes(payload)
+        self.expected_pdfs[f"{book}/{book}.pdf"] = hashlib.sha256(payload).hexdigest()
+
+    @rule(junk_kind=st.sampled_from(["derived_md", "bundle_dir", "stray_root"]))
+    def rule_dirty_workspace(self, junk_kind: str) -> None:
+        self.seq += 1
+        if junk_kind == "derived_md":
+            d = self.track / "contents" / f"Derived_{self.seq}"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "notes.md").write_text("# derived\n", encoding="utf-8")
+        elif junk_kind == "bundle_dir":
+            (self.track / "bundles").mkdir(exist_ok=True)
+            (self.track / "bundles" / f"b_{self.seq}.txt").write_text("x", encoding="utf-8")
+        else:
+            (self.track / f"stray_{self.seq}.tmp").write_text("junk", encoding="utf-8")
+
+    @rule()
+    def rule_reset(self) -> None:
+        apply_scaffold_reset("handcrafted", self.track, options=ScaffoldResetOptions(workspace_dir=self.ws))
+        assert verify_project_scaffold("handcrafted", self.track) == (True, ())
+        assert not (self.track / "bundles").exists()
+
+    @invariant()
+    def invariant_original_pdfs_preserved_byte_for_byte(self) -> None:
+        contents_root = self.track / "contents"
+        actual = {
+            p.relative_to(contents_root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(contents_root.rglob("*.pdf"))
+            if p.is_file()
+        }
+        assert actual == self.expected_pdfs
+
+
+@pytest.mark.unit
+def test_stateful_project_scaffold_reset_machine() -> None:
+    """[Stateful] RuleBasedStateMachine으로 임의 원본 PDF·파생 잡파일 추가 및 --reset --apply 반복 시 원본 보존을 검증한다."""
+    run_state_machine_as_test(
+        _ProjectScaffoldResetStateMachine,
+        settings=settings(max_examples=15, stateful_step_count=8, deadline=None),
+    )
+
+
+@pytest.mark.unit
+def test_resetter_mutation_boundaries_symlink_ancestor_transients_and_report_truncation(tmp_path: Path) -> None:
+    """[Mutation Kill] 중간 심링크 조상 차단, .DS_Store/.ocr/_*.json 정리 경계, 빈 부모 정리 및 15/17건 리포트 경계를 검증한다."""
+    ws = tmp_path / "ws"
+    real_parent = tmp_path / "real_parent"
+    (real_parent / "child_track").mkdir(parents=True)
+    ws.mkdir()
+    os.symlink(real_parent, ws / "sym_parent")
+
+    # 1) 워크스페이스 하위 중간 조상이 심볼릭 링크인 경로 차단 (Mutation L85/L86/L94 kill)
+    with pytest.raises(ClassificationError, match="심볼릭 링크"):
+        plan_scaffold_reset("handcrafted", ws / "sym_parent" / "child_track", options=ScaffoldResetOptions(workspace_dir=ws))
+
+    # 2) contents/ 직속 _*.json, .DS_Store, .ocr/ 및 PDF 도서 폴더의 파생 .md는 삭제, keep.json·_keep.pdf·로컬 마크다운 코퍼스는 보존
+    track = ws / "mut-track"
+    book_dir = track / "contents" / "Book"
+    local_corpus = track / "contents" / "LocalCorpus"
+    book_dir.mkdir(parents=True)
+    local_corpus.mkdir(parents=True)
+    (track / "contents" / ".DS_Store").write_text("mac", encoding="utf-8")
+    (track / "contents" / ".ocr").mkdir()
+    (track / "contents" / ".ocr" / "page1.txt").write_text("ocr", encoding="utf-8")
+    (track / "contents" / "_ocr_cache.json").write_text("{}", encoding="utf-8")
+    (track / "contents" / "keep.json").write_text("{}", encoding="utf-8")
+    (track / "contents" / "_keep.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+    (book_dir / "Book.pdf").write_bytes(b"%PDF-1.4\n%%EOF\n")
+    (book_dir / "derived.md").write_text("# derived\n", encoding="utf-8")
+    (local_corpus / "note.md").write_text("# local corpus\n", encoding="utf-8")
+
+    apply_scaffold_reset("handcrafted", track, options=ScaffoldResetOptions(workspace_dir=ws))
+    assert not (track / "contents" / ".DS_Store").exists()
+    assert not (track / "contents" / ".ocr").exists()
+    assert not (track / "contents" / "_ocr_cache.json").exists()
+    assert not (book_dir / "derived.md").exists()
+    assert (track / "contents" / "keep.json").is_file()
+    assert (track / "contents" / "_keep.pdf").is_file()
+    assert (book_dir / "Book.pdf").is_file()
+    assert (local_corpus / "note.md").is_file()
+    assert (track / "contents").is_dir()
+
+    # 2b) TOCTOU 삭제 상위 심링크 변조 차단 (_unlink_or_rmtree boundary_root guard — Mutation L255/L262 kill)
+    outside_dir = tmp_path / "outside_victim_dir"
+    outside_dir.mkdir()
+    victim = outside_dir / "precious.txt"
+    victim.write_text("do-not-delete", encoding="utf-8")
+    tampered = track / "tampered_link"
+    os.symlink(outside_dir, tampered)
+    with pytest.raises(ClassificationError, match="심볼릭 링크"):
+        _unlink_or_rmtree(tampered / "precious.txt", boundary_root=track)
+    assert victim.read_text(encoding="utf-8") == "do-not-delete"
+    tampered.unlink()
+
+    # 3) 리포트 15건 정확 경계(절단 없음) vs 17건("... 외 2건") 검증 (Mutation L334/L335 kill)
+    for idx in range(15):
+        (track / f"junk_{idx:02d}.tmp").write_text("x", encoding="utf-8")
+    plan_15 = plan_scaffold_reset("handcrafted", track, options=ScaffoldResetOptions(workspace_dir=ws))
+    assert len(plan_15.removed_paths) == 15
+    assert "... 외 " not in format_scaffold_reset_plan(plan_15, applied=False)
+
+    for idx in range(15, 17):
+        (track / f"junk_{idx:02d}.tmp").write_text("x", encoding="utf-8")
+    plan_17 = plan_scaffold_reset("handcrafted", track, options=ScaffoldResetOptions(workspace_dir=ws))
+    assert len(plan_17.removed_paths) == 17
+    assert "... 외 2개" in format_scaffold_reset_plan(plan_17, applied=False)
+
+
+@pytest.mark.unit
+def test_r5_resetter_relative_cwd_symlink_ancestor_and_contents_symlink_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """[Round 5 보안 회귀] 상대경로 심링크 CWD 조상 우회와 contents/ 심링크 외부 순회·노출을 차단한다."""
+    ws = tmp_path / "reset_ws"
+    ws.mkdir()
+    outside = tmp_path / "reset_outside"
+    (outside / "sub_proj").mkdir(parents=True)
+    link_dir = ws / "link_dir"
+    link_dir.symlink_to(outside)
+
+    # 1) 논리 PWD가 심링크 CWD(reset_ws/link_dir)인 상대경로 호출 차단
+    monkeypatch.chdir(link_dir)
+    monkeypatch.setenv("PWD", str(link_dir))
+    with pytest.raises(ClassificationError, match="심볼릭 링크"):
+        plan_scaffold_reset("handcrafted", "sub_proj", options=ScaffoldResetOptions(workspace_dir=ws))
+
+    # 2) PWD가 현재 CWD와 불일치하거나 존재하지 않을 때도 os.path.abspath 폴백이 정상 동작한다
+    safe_dir = ws / "safe_parent"
+    (safe_dir / "ok_proj").mkdir(parents=True)
+    monkeypatch.chdir(safe_dir)
+    monkeypatch.setenv("PWD", str(ws / "nonexistent_pwd_dir"))
+    assert plan_scaffold_reset("handcrafted", "ok_proj", options=ScaffoldResetOptions(workspace_dir=ws)).target_dir == (
+        safe_dir / "ok_proj"
+    ).resolve()
+    monkeypatch.setenv("PWD", str(outside))
+    assert plan_scaffold_reset("handcrafted", "ok_proj", options=ScaffoldResetOptions(workspace_dir=ws)).target_dir == (
+        safe_dir / "ok_proj"
+    ).resolve()
+    monkeypatch.delenv("PWD", raising=False)
+    assert plan_scaffold_reset("handcrafted", "ok_proj", options=ScaffoldResetOptions(workspace_dir=ws)).target_dir == (
+        safe_dir / "ok_proj"
+    ).resolve()
+
+    # 3) contents/ 자체가 심링크인 프로젝트는 외부 파일을 순회하거나 계획에 노출하지 않는다
+    ext_contents = tmp_path / "ext_contents_secret"
+    (ext_contents / "SecretBook").mkdir(parents=True)
+    (ext_contents / "SecretBook" / "SecretBook.pdf").write_bytes(b"%PDF-1.7\n%%EOF\n")
+    (ext_contents / "SecretBook" / "derived.txt").write_text("KEEP_OUTSIDE\n", encoding="utf-8")
+    proj2 = ws / "proj2"
+    proj2.mkdir()
+    (proj2 / "contents").symlink_to(ext_contents)
+    plan2 = plan_scaffold_reset("handcrafted", proj2, options=ScaffoldResetOptions(workspace_dir=ws))
+    assert plan2.removed_paths == ()
+    assert plan2.preserved_raw_items == ()
+
+
+

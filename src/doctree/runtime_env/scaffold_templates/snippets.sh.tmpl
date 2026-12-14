@@ -1,0 +1,284 @@
+#!/usr/bin/env bash
+# ---
+# title: snippets
+# description: 프로젝트 내 핵심 코드 스니펫([[snippet]] / @snippet) 검색·검증·추출기
+# authors: [coralstay]
+# license: AGPL-3.0-only
+# status: draft
+# created_date: '2026-12-10'
+# updated_date: '2026-12-12'
+# ---
+# [왜] 트랙 내 검증 스니펫(@snippet / [[snippet]])을 doctree CLI 위임(FREERIDE_TRACK_ROOT 선행 연산자 정규화 및
+#   --path=<경로> 단일 토큰 전달, 공식 --export-path/--export-blog-dir 정합, 옵션 빈값·혼용 인자 주입(CWE-88) 차단 포함) 또는
+#   오프라인 grep 폴백으로 POSIX §12.2 규약·CDPATH 주입(CWE-426)·GREP_OPTIONS·NO_COLOR·개행·바이너리·FIFO·대소문자 무관 *.bak 격리에 안전하게 조회하려고 만들었다.
+#   참고: 『읽기 쉬운 코드』 Ch.2·10, 『Code Complete 2』 Ch.7·8·11, 『Efficient Linux at the Command Line』,
+#   『리팩터링 2판』 Ch.6(단계 쪼개기), 『실용주의 프로그래머』 Ch.4(계약에 의한 설계), 『굳코드 배드코드』 Ch.3,
+#   『소프트웨어 아키텍처 The Hard Parts』 Ch.3·Ch.8(Connascence of Name·SSOT),
+#   MITRE CWE-88/CWE-426, OWASP ASVS v5.0 V1.2.5/V5.3.2, NIST SP 800-218 SSDF PW.8,
+#   POSIX.1-2024 Ch.12.2 (https://pubs.opengroup.org/onlinepubs/9799919799/),
+#   Google Shell Style Guide (https://google.github.io/styleguide/shellguide.html),
+#   clig.dev (https://clig.dev/), no-color.org (https://no-color.org/).
+# [동작] 입력: -h/--help, -V/--version, doctree snippet 공식 옵션(--list/--status/--verify/--reviewer/--path/
+#   --export/--export-path/--export-blog/--export-blog-dir/--include-unverified), -- <리터럴>, 또는 키워드(기본 @snippet) →
+#   처리: 시작 시 CDPATH 해제 → 전 인자 위치에서 미지 -* 플래그·빈 값·관리 옵션과 검색어/-- 혼용 선검증(종료 2) 후
+#   PATH에 doctree 존재 시 정규화한 FREERIDE_TRACK_ROOT를 --path=<경로>로 전달해 exec 위임, 미설치 시 doctree 전용 옵션은 종료 1 반환하고
+#   practice/·tips/ 대상 unset GREP_OPTIONS + LC_ALL=C grep -rnFI -D skip --exclude='*.[bB][aA][kK]' --color=never 정렬 조회 → 출력: 매칭 목록(0) 또는 오류(1/2).
+# [확인] doctree test_project_scaffolder(CWE-88/426·대소문자 무관 *.bak·--export-path/--export-blog-dir·FREERIDE_TRACK_ROOT·GREP_OPTIONS·bash/zsh·shellcheck) 통과 (2026-12-12).
+# [한계] doctree가 PATH에 없을 때는 정적 문자열 검색 폴백만 수행하며 --list/--status/--verify/--export/--export-blog 관리 기능은 제공하지 않는다.
+set -euo pipefail
+unset CDPATH
+
+readonly SCRIPT_NAME="$0"
+readonly SCRIPT_VERSION="snippets.sh 2.0.0"
+
+print_usage() {
+  cat << EOF
+사용법: $SCRIPT_NAME [<키워드> | -- <리터럴_키워드> | --list | --status | --verify <심볼> | --export [--export-path <경로>] | --export-blog [--export-blog-dir <경로>]]
+옵션:
+  --list                      추출된 전체 스니펫 목록 출력 (doctree 필요)
+  --status                    스니펫 인간 검증 상태 요약 출력 (doctree 필요)
+  --verify <심볼>             지정한 심볼 스니펫을 VERIFIED로 승인 (doctree 필요)
+  --reviewer <검토자>         --verify 승인 시 기록할 검토자 지정 (doctree 필요)
+  --path <경로>               대상 프로젝트 또는 practice/ 경로 지정 (doctree 필요)
+  --export                    스니펫 마크다운 대시보드 내보내기 (doctree 필요)
+  --export-path <경로>        --export 출력 마크다운 파일 경로 지정 (doctree 필요)
+  --export-blog               기술 블로그 포스트 내보내기 (doctree 필요)
+  --export-blog-dir <경로>    --export-blog 출력 디렉터리 경로 지정 (doctree 필요)
+  --include-unverified        --export-blog 시 미검증 스니펫 포함 (doctree 필요)
+  -- <키워드>                 옵션 파싱 종료 후 리터럴 문자열 검색 (예: -- --status, -- -h)
+  -h, --help                  이 도움말을 출력하고 종료
+  -V, --version               스크립트 버전을 출력하고 종료
+환경변수:
+  FREERIDE_TRACK_ROOT  탐색 기준 트랙 디렉터리 (미지정 시 현재 디렉터리, doctree 위임 시 --path 자동 전달)
+  NO_COLOR             비공백 설정 시 ANSI 색상 비활성화 (오프라인 폴백은 항상 무색상)
+EOF
+}
+
+is_doctree_snippet_option() {
+  case "$1" in
+    --list|--status|--export|--export-blog|--include-unverified|--verify|--verify=*|--reviewer|--reviewer=*|--path|--path=*|--export-path|--export-path=*|--export-blog-dir|--export-blog-dir=*)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+option_requires_value() {
+  case "$1" in
+    --verify|--reviewer|--path|--export-path|--export-blog-dir)
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+validate_snippet_option_token() {
+  local option_token="$1"
+  local positional_count="$2"
+  if ! is_doctree_snippet_option "$option_token"; then
+    printf '오류: 알 수 없는 옵션입니다: %s\n' "$option_token" >&2
+    print_usage >&2
+    exit 2
+  fi
+  if [ "$positional_count" -gt 0 ]; then
+    printf '오류: 검색어와 관리 옵션을 함께 지정할 수 없습니다: %s\n' "$option_token" >&2
+    print_usage >&2
+    exit 2
+  fi
+  case "$option_token" in
+    --*=*)
+      if [ -z "${option_token#*=}" ]; then
+        printf '오류: 옵션에 값이 필요합니다: %s\n' "$option_token" >&2
+        print_usage >&2
+        exit 2
+      fi
+      ;;
+  esac
+}
+
+validate_snippet_argv() {
+  local expect_value=0
+  local has_doctree_option=0
+  local positional_count=0
+  local arg_index=0
+  local arg_token=""
+  for arg_token in "$@"; do
+    arg_index=$((arg_index + 1))
+    if [ "$expect_value" -eq 1 ]; then
+      if [ -z "$arg_token" ]; then
+        printf '오류: 옵션에 값이 필요합니다.\n' >&2
+        print_usage >&2
+        exit 2
+      fi
+      expect_value=0
+      continue
+    fi
+    if [ "$arg_token" = "--" ]; then
+      if [ "$arg_index" -ne 1 ] || [ "$#" -ne 2 ] || [ -z "${2:-}" ]; then
+        printf '오류: -- 옵션 뒤에는 비어 있지 않은 리터럴 검색어 1개가 필요합니다.\n' >&2
+        print_usage >&2
+        exit 2
+      fi
+      break
+    fi
+    case "$arg_token" in
+      -*)
+        validate_snippet_option_token "$arg_token" "$positional_count"
+        has_doctree_option=1
+        if option_requires_value "$arg_token"; then
+          expect_value=1
+        fi
+        ;;
+      *)
+        if [ "$has_doctree_option" -eq 1 ]; then
+          printf '오류: 관리 옵션 뒤에 예기치 않은 인자가 있습니다: %s\n' "$arg_token" >&2
+          print_usage >&2
+          exit 2
+        fi
+        positional_count=$((positional_count + 1))
+        if [ "$positional_count" -gt 1 ]; then
+          printf '오류: 인자가 올바르지 않습니다: %s\n' "$arg_token" >&2
+          print_usage >&2
+          exit 2
+        fi
+        ;;
+    esac
+  done
+  if [ "$expect_value" -eq 1 ]; then
+    printf '오류: 옵션에 값이 필요합니다.\n' >&2
+    print_usage >&2
+    exit 2
+  fi
+}
+
+{{COMMON_SEARCH_RUNNER}}
+
+delegate_to_doctree_if_available() {
+  if ! command -v doctree >/dev/null 2>&1; then
+    return 0
+  fi
+  local has_explicit_path=0
+  local skip_next_value=0
+  local arg_token=""
+  for arg_token in "$@"; do
+    if [ "$skip_next_value" -eq 1 ]; then
+      skip_next_value=0
+      continue
+    fi
+    case "$arg_token" in
+      --)
+        break
+        ;;
+      --path|--path=*)
+        has_explicit_path=1
+        break
+        ;;
+      --verify|--reviewer|--export-path|--export-blog-dir)
+        skip_next_value=1
+        ;;
+    esac
+  done
+  if [ -n "${FREERIDE_TRACK_ROOT:-}" ] && [ "$has_explicit_path" -eq 0 ]; then
+    local normalized_track_root=""
+    normalize_track_root_path "$FREERIDE_TRACK_ROOT"
+    exec doctree snippet --path="$normalized_track_root" "$@"  # ---- 1
+  fi
+  exec doctree snippet "$@"
+}
+
+reject_offline_doctree_options() {
+  local arg_token=""
+  for arg_token in "$@"; do
+    if [ "$arg_token" = "--" ]; then
+      break
+    fi
+    if is_doctree_snippet_option "$arg_token"; then  # ---- 2
+      printf '오류: doctree CLI를 찾을 수 없어 %s 옵션을 실행할 수 없습니다.\n' "$arg_token" >&2
+      exit 1
+    fi
+  done
+}
+
+resolve_offline_search_query() {
+  search_query="@snippet"
+  if [ "$#" -eq 0 ]; then
+    search_query="@snippet"
+  elif [ "$#" -eq 2 ] && [ "$1" = "--" ]; then
+    search_query="$2"  # ---- 3
+  elif [ "$#" -eq 1 ]; then
+    if [ -z "$1" ]; then
+      search_query="@snippet"
+    else
+      search_query="$1"
+    fi
+  else
+    printf '오류: 인자가 올바르지 않습니다.\n' >&2
+    print_usage >&2
+    exit 2
+  fi
+}
+
+main() {
+  if [ "$#" -ge 1 ]; then
+    case "$1" in
+      -h|--help)
+        if [ "$#" -ne 1 ]; then
+          printf '오류: %s 옵션은 추가 인자를 받지 않습니다.\n' "$1" >&2
+          print_usage >&2
+          return 2
+        fi
+        print_usage
+        return 0
+        ;;
+      -V|--version)
+        if [ "$#" -ne 1 ]; then
+          printf '오류: %s 옵션은 추가 인자를 받지 않습니다.\n' "$1" >&2
+          print_usage >&2
+          return 2
+        fi
+        printf '%s\n' "$SCRIPT_VERSION"
+        return 0
+        ;;
+    esac
+    validate_snippet_argv "$@"
+  fi
+
+  delegate_to_doctree_if_available "$@"
+  reject_offline_doctree_options "$@"
+
+  local search_query="@snippet"
+  resolve_offline_search_query "$@"
+  validate_no_newline_query "$search_query"
+
+  local -a search_roots=()
+  collect_search_roots "tips"
+  if [ "${#search_roots[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  run_safe_fixed_grep "$search_query"  # ---- 4
+}
+
+main "$@"
+
+# ======== 노트 ========
+# 1 exec 위임 및 FREERIDE_TRACK_ROOT --path=<경로> 안전 전달 (CWE-88)
+#   설명: doctree CLI가 PATH에 있을 때 명시적 --path가 없으면 선행 하이픈을 ./로 정규화한 FREERIDE_TRACK_ROOT를 --path=<경로> 단일 인자로 전달하고 exec로 교체해 옵션 주입을 차단하고 시그널·종료코드를 보존한다.
+#   관련: MITRE CWE-88 (https://cwe.mitre.org/data/definitions/88.html), POSIX.1-2024 exec (https://pubs.opengroup.org/onlinepubs/9799919799/), clig.dev (https://clig.dev/)
+#   개념: 옵션 주입 방어, 프로세스 교체, 환경변수 계약 일관성
+# 2 오프라인 폴백 시 doctree 전용 옵션 명시 오류
+#   설명: doctree 미설치 상태에서 공식 snippet 관리 플래그(--list/--status/--verify/--reviewer/--path/--export/--export-path/--export-blog/--export-blog-dir/--include-unverified)를 문자열 검색으로 오동작시키지 않고 종료 코드 1로 알린다.
+#   관련: 『굳코드 배드코드』 Ch.3, 『실용주의 프로그래머』 Ch.4, 『소프트웨어 아키텍처 The Hard Parts』 Ch.3
+#   개념: Fail-Fast, 명시적 계약, Connascence of Name
+# 3 POSIX 옵션 종료자 처리 및 전 위치 옵션·인자 주입 차단 (CWE-88)
+#   설명: 선두 -- 뒤 리터럴 검색어 1개만 허용하고, 옵션 빈값·플래그형 값(-*)·관리 옵션과 검색어/-- 혼용을 모두 종료 코드 2로 차단한다.
+#   관련: MITRE CWE-88, POSIX.1-2024 Ch.12.2 Guideline 10 (https://pubs.opengroup.org/onlinepubs/9799919799/), OWASP ASVS v5.0 V1.2.5
+#   개념: 옵션 종료자(--), 입력 경계 검증, 인자 주입 방어
+# 4 바이너리/FIFO/NO_COLOR/GREP_OPTIONS/대소문자 무관 *.bak 안전 폴백 검색
+#   설명: unset GREP_OPTIONS로 외부 grep 반전·색상 주입을 차단하고, -F/-I/-D skip/--color=never/--exclude='*.[bB][aA][kK]'/--exclude-dir='*.[bB][aA][kK]'로 격리 백업 제외 및 결정론적 무색상 출력을 보장한다.
+#   관련: https://no-color.org/, OWASP ASVS v5.0 V5.3.2, 『Efficient Linux at the Command Line』, Google Shell Style Guide (https://google.github.io/styleguide/shellguide.html)
+#   개념: NO_COLOR 계약, 로캘 결정론, 격리 백업 차단

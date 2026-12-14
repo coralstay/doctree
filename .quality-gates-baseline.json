@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "tool": "arch-fitness",
+  "entries": {
+    "FF-05:src/doctree/doctree_cli/audit_cli_handlers.py:cmd_audit": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/audit_cli_handlers.py:cmd_classify": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/cli_runtime.py:CliRuntimeContext.now_fn": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/command_dispatcher.py:cmd_help": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/drive_cli_handlers.py:cmd_auth": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/drive_cli_handlers.py:cmd_status": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/drive_cli_handlers.py:cmd_update": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/drive_sync_cli_handlers.py:cmd_organize": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/drive_sync_cli_handlers.py:cmd_pull": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/drive_sync_cli_handlers.py:cmd_sync": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/oss_cli_handlers.py:cmd_oss_check": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/oss_cli_handlers.py:cmd_oss_check(now_fn)": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/oss_cli_handlers.py:cmd_oss_find": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/oss_cli_handlers.py:cmd_oss_render": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/oss_cli_handlers.py:cmd_oss_render(now_fn)": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/oss_cli_handlers.py:cmd_oss_sync": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/oss_cli_handlers.py:cmd_oss_sync(now_fn)": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/oss_cli_handlers.py:register_oss_subparser(now_fn)": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/pipeline_cli_handlers.py:cmd_migrate": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/pipeline_cli_handlers.py:cmd_ocr": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/pipeline_cli_handlers.py:cmd_parse": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/pipeline_cli_handlers.py:cmd_validate": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/pipeline_cli_handlers.py:cmd_vlm": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/workspace_cli_handlers.py:cmd_layout": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/workspace_cli_handlers.py:cmd_practice": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/workspace_cli_handlers.py:cmd_scaffold": [
+      1
+    ],
+    "FF-05:src/doctree/doctree_cli/workspace_cli_handlers.py:cmd_snippet": [
+      1
+    ],
+    "FF-05:src/doctree/pipeline/vlm_prompts.py:global:LATEX_CMD_RE": [
+      1
+    ]
+  }
+}

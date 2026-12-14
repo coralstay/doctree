@@ -5,8 +5,16 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] 구글 드라이브 PDF 목록 스냅샷을 결정적 JSON으로 기록하고 직전 스냅샷과 파일 ID 기준으로
+#   대조하며, size_bytes의 문자열/정수 표현 차이로 인한 거짓 content_changed 오탐을 제거한다.
+#   참고: 『읽기 쉬운 코드』 명명, 『Code Complete 2』 불변 데이터 구조, 『유닛 테스팅 단위 테스트』 상태 전이,
+#   RFC 3339 타임스탬프, Unicode UAX #15 NFC.
+# [동작] 입력: 드라이브 레코드 목록·스냅샷 디렉터리·KST 시각 → 처리: 직전 스냅샷 로드,
+#   ID·NFC·정규화 크기/SHA-256 기준 diff 계산, 원자적 JSON 저장 → 출력: RunResult 및 Changes.
+# [확인] pytest tests/drive_sync/test_snapshot_diff_tracker.py (대수적 불변식·RuleBasedStateMachine·size_bytes 정규화).
+# [한계] 같은 날 재실행 시 당일 스냅샷 파일을 덮어쓰므로 일중 세부 히스토리는 보관하지 않는다.
 """목록 스냅샷 저장과 직전 스냅샷 비교 (KBI-4).
 
 snapshots/
@@ -18,12 +26,13 @@ import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
+from doctree.runtime_env.atomic_io import atomic_write_text
 from doctree.runtime_env.boundary_errors import DoctreeBoundaryError, SnapshotStorageError
-from doctree.runtime_env.workspace_settings import PathLike, atomic_write_text, normalize_nfc
+from doctree.runtime_env.workspace_settings import KST, PathLike, normalize_nfc
 
 __all__ = [
     "KST",
@@ -41,8 +50,7 @@ __all__ = [
 
 Record = Mapping[str, Any]
 
-KST = timezone(timedelta(hours=9))  # ---- 1
-_SNAPSHOT_NAME = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})\.json\Z")
+_SNAPSHOT_NAME = re.compile(r"^([0-9]{4}-[0-9]{2}-[0-9]{2})\.json\Z")  # ---- 1
 
 
 def snapshot_date(now: datetime) -> date:  # ---- 2
@@ -60,8 +68,8 @@ def save_snapshot(records: Iterable[Record], snapshots_dir: PathLike, now: datet
     같은 날짜 파일이 있으면 덮어쓴다. 레코드는 id 순으로, 키는 사전순으로 정렬해
     같은 입력이면 같은 바이트가 나오게 한다(UTF-8, ensure_ascii=False).
     """
-    recs = sorted((dict(r) for r in records), key=lambda r: str(r.get("id", "")))
-    payload = {"taken_at": now.isoformat(), "count": len(recs), "records": recs}
+    sorted_records = sorted((dict(record) for record in records), key=lambda record: str(record.get("id", "")))
+    payload = {"taken_at": now.isoformat(), "count": len(sorted_records), "records": sorted_records}
     path = Path(snapshots_dir) / f"{snapshot_date(now).isoformat()}.json"
     text = json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n"
     return atomic_write_text(path, text)
@@ -157,17 +165,29 @@ def _change_sort_key(change: Change) -> tuple[str, str]:
     return (change.name, change.id)
 
 
+def _normalize_size_value(raw_size: Any) -> int | str | None:
+    """size_bytes의 숫자 문자열('1024')과 정수(1024)를 동일 정수로 정규화한다."""
+    if raw_size is None or isinstance(raw_size, bool):
+        return None
+    if isinstance(raw_size, int):
+        return raw_size
+    try:
+        return int(str(raw_size).strip())
+    except ValueError:
+        return str(raw_size).strip()
+
+
 def _content_change(old_record: Record, new_record: Record) -> tuple[str, str] | None:  # ---- 7
     """내용 변경이면 (old, new) 표시값을, 아니면 None.
 
-    SHA-256이 양쪽 다 있으면 SHA-256으로(공백 제거·소문자 정규화 기준), 한쪽이라도 비어 있으면 크기(size_bytes)로 판단한다.
+    SHA-256이 양쪽 다 있으면 SHA-256으로(공백 제거·소문자 정규화 기준), 한쪽이라도 비어 있으면 정규화된 크기(size_bytes)로 판단한다.
     """
     old_sha256 = str(old_record.get("sha256") or "").strip().lower()
     new_sha256 = str(new_record.get("sha256") or "").strip().lower()
     if old_sha256 and new_sha256:
         return (old_sha256, new_sha256) if old_sha256 != new_sha256 else None
-    old_size = old_record.get("size_bytes")
-    new_size = new_record.get("size_bytes")
+    old_size = _normalize_size_value(old_record.get("size_bytes"))
+    new_size = _normalize_size_value(new_record.get("size_bytes"))
     return (str(old_size), str(new_size)) if old_size != new_size else None
 
 
@@ -237,17 +257,17 @@ def change_summary(run: RunResult) -> str:
     """최근 변경 한 줄 요약: '최초 등록 N권' / '변경 없음' / '추가 1 · 삭제 2 …'."""
     if run.first_run:
         return f"최초 등록 {run.total}권"
-    ch = run.changes
-    if ch.is_empty:
+    diff_changes = run.changes
+    if diff_changes.is_empty:
         return "변경 없음"
     parts = [
-        ("추가", len(ch.added)),
-        ("삭제", len(ch.removed)),
-        ("이름 변경", len(ch.renamed)),
-        ("폴더 이동", len(ch.moved)),
-        ("내용 변경", len(ch.content_changed)),
+        ("추가", len(diff_changes.added)),
+        ("삭제", len(diff_changes.removed)),
+        ("이름 변경", len(diff_changes.renamed)),
+        ("폴더 이동", len(diff_changes.moved)),
+        ("내용 변경", len(diff_changes.content_changed)),
     ]
-    return " · ".join(f"{label} {n}" for label, n in parts if n)
+    return " · ".join(f"{label} {count}" for label, count in parts if count)
 
 
 def record_run(records: Iterable[Record], snapshots_dir: PathLike, now: datetime) -> RunResult:  # ---- 10
@@ -265,8 +285,8 @@ def record_run(records: Iterable[Record], snapshots_dir: PathLike, now: datetime
 
 
 # ======== 노트 ========
-# 1 스냅샷 날짜는 KST 기준
-#   설명: 실행 시각을 UTC+9로 바꿔 날짜를 정한다. 서버 시간대와 무관하게 같은 날 재실행이 같은 파일을 덮어쓴다.
+# 1 스냅샷 파일명 패턴 및 KST 기준
+#   설명: KST(workspace_settings SSOT)로 날짜를 정해 서버 시간대와 무관하게 YYYY-MM-DD.json으로 저장한다.
 #   관련: tests/runtime_env/test_boundary_errors.py (KST 자정 경계)
 #   개념: 시간대 경계
 # 2 KST 날짜 변환

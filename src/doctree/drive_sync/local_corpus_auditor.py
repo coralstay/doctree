@@ -5,13 +5,16 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-08'
-# updated_date: '2026-12-11'
+# updated_date: '2026-12-12'
 # ---
 # [왜] Drive 외 로컬 코퍼스(contents/), 불변 도서 부록(.book-sources/), 외부 오픈소스(.opensource/)가
-#   category_tree.yaml 분류 그래프와 실제 디스크 심볼릭 링크에서 어긋나는 드리프트를 방지한다.
-# [동작] 입력: local_corpus_map.yaml · category_tree.yaml · 워크스페이스 디스크 → 처리: contents/book_source/opensource
-#   3종 양방향 정합성 및 트랙 심볼릭 링크 검사 → 출력: LocalCorpusFinding 튜플
-# [확인] pytest tests/ (349/349 통과) 및 doctree audit --tree --fast --strict(위반 0건) · --self-check(9/9)로 검증한다.
+#   category_tree.yaml 분류 그래프·17개 트랙 목록·실제 디스크 심볼릭 링크에서 어긋나는
+#   드리프트와 손상 index.json 무음 스킵·경로 탈출(CWE-22)을 차단하고 공용 ViolationCode로 의미 결합을 제거한다.
+#   참고: 『소프트웨어 아키텍처 The Hard Parts』 Connascence of Meaning·SSOT, 『리팩터링 2판』 Replace Primitive with Object,
+#   『Code Complete 2』 입력 경계 검증, Unicode UAX #15 NFC, CWE-22 (https://cwe.mitre.org/data/definitions/22.html).
+# [동작] 입력: local_corpus_map.yaml · category_tree.yaml · 워크스페이스 디스크 → 처리: 세그먼트 탈출 검증,
+#   손상된 저장소 index.json 엄격 거부, contents/book_source/opensource 3종 양방향 정합성 검사 → 출력: LocalCorpusFinding 튜플.
+# [확인] pytest tests/drive_sync/test_local_corpus_auditor.py (17개 트랙 SSOT·손상 index.json 거부·경로 탈출·Hypothesis).
 # [한계] .book-sources/ 와 .opensource/ 내부 개별 파일 내용 해시는 검사하지 않으며 버전 디렉터리 존재와 심볼릭 링크 일치만 검증한다.
 """로컬 수집 코퍼스(`contents/`), 도서 부록(`.book-sources/`), 외부 오픈소스(`.opensource/`) 매핑표 로드·동기화·양방향 정합성 검증."""
 from __future__ import annotations
@@ -19,14 +22,17 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
 import yaml
 
+from doctree.runtime_env.atomic_io import atomic_write_text
 from doctree.runtime_env.boundary_errors import ClassificationError
-from doctree.runtime_env.layout_profile_store import (
+from doctree.runtime_env.workspace_settings import PathLike, normalize_nfc
+from doctree.runtime_env.yaml_schema import (
     read_strict_yaml,
     validate_list,
     validate_mapping_keys,
@@ -34,7 +40,6 @@ from doctree.runtime_env.layout_profile_store import (
     validate_schema_version_one,
     validate_unique_item,
 )
-from doctree.runtime_env.workspace_settings import PathLike, atomic_write_text, normalize_nfc
 
 __all__ = [
     "PACK_PREFIX_TO_LAW_CATEGORY",
@@ -43,11 +48,25 @@ __all__ = [
     "LocalCorpusAuditContext",
     "LocalCorpusEntry",
     "LocalCorpusFinding",
+    "ViolationCode",
     "audit_local_corpora",
     "discover_and_sync_local_corpus_map",
     "load_local_corpus_map",
     "save_local_corpus_map",
 ]
+
+
+class ViolationCode(StrEnum):
+    """`category_tree.yaml` 분류 그래프·로컬 코퍼스·오픈소스 정합성 8대 위반 유형 (공용 SSOT)."""
+
+    UNMAPPED_CATEGORY = "unmapped_category"
+    MISSING_DRIVE_BOOK = "missing_drive_book"
+    WRONG_TRACK = "wrong_track"
+    NON_FLAT_PDF_PATH = "non_flat_pdf_path"
+    CORRUPT_LOCAL_PDF = "corrupt_local_pdf"
+    ORPHAN_MIRROR_DIR = "orphan_mirror_dir"
+    MISSING_LOCAL_CORPUS = "missing_local_corpus"
+    UNREGISTERED_LOCAL_CORPUS = "unregistered_local_corpus"
 
 VALID_CORPUS_KINDS: Final[frozenset[str]] = frozenset({"contents", "opensource", "book_source"})
 _VERSIONED_KINDS: Final[frozenset[str]] = frozenset({"opensource", "book_source"})
@@ -91,13 +110,12 @@ PACK_PREFIX_TO_LAW_CATEGORY: Final[Mapping[str, str]] = MappingProxyType({
     "21_": "law.hotel-commerce-product",
 })
 
-_TRACK_DEFAULT_CONTENTS_CATEGORY: Final[Mapping[str, str]] = MappingProxyType({
+_TRACK_DEFAULT_CONTENTS_CATEGORY: Final[Mapping[str, str]] = MappingProxyType({  # ---- 1
     "architecture": "architecture.standards-codes",
     "business": "business.economics-glossary",
     "cloud-devops": "infrastructure.containers-cloud",
     "coding-style-refactoring-principles": "software.clean-code",
     "databases": "databases.sql",
-    "english": "languages-human.english-vocabulary",
     "handcrafted-cpp": "cs.operating-systems",
     "handcrafted-java": "languages.java",
     "handcrafted-python": "languages.python",
@@ -107,6 +125,7 @@ _TRACK_DEFAULT_CONTENTS_CATEGORY: Final[Mapping[str, str]] = MappingProxyType({
     "learning": "learning.knowledge-management",
     "math": "mathematics.linear-algebra",
     "networking": "cs.networks",
+    "real-estate": "real-estate.appraisal",
     "research": "papers.ai-ml",
     "software-architecture": "software.architecture",
 })
@@ -129,7 +148,7 @@ class LocalCorpusEntry:
 class LocalCorpusFinding:
     """로컬 코퍼스·오픈소스 검증 위반 단일 항목."""
 
-    code: str
+    code: ViolationCode
     target: str
     detail: str
 
@@ -145,49 +164,67 @@ class LocalCorpusAuditContext:
     all_tracks: frozenset[str]
 
 
-def _parse_linked_tracks(raw_links: Any, primary_track: str, loc: str) -> tuple[str, ...]:
+def _validate_safe_single_segment(value: str, field_location: str) -> str:  # ---- 2
+    if value in (".", "..") or "/" in value or "\\" in value or not value.isprintable():
+        raise ClassificationError(f"{field_location}에 허용되지 않는 경로 세그먼트가 포함되었습니다: {value!r}")
+    return value
+
+
+def _parse_linked_tracks(raw_links: Any, primary_track: str, location: str) -> tuple[str, ...]:
     if raw_links is None:
         return (primary_track,)
-    items = validate_list(raw_links, f"{loc}.linked_tracks", nonempty=True)
+    items = validate_list(raw_links, f"{location}.linked_tracks", nonempty=True)
     seen: set[str] = set()
     parsed: list[str] = []
-    for idx, val in enumerate(items):
-        tr = validate_nonempty_str(val, f"{loc}.linked_tracks[{idx}]")
-        validate_unique_item(tr, seen, f"{loc}.linked_tracks[{idx}]")
-        parsed.append(tr)
+    for item_index, raw_track in enumerate(items):
+        field_loc = f"{location}.linked_tracks[{item_index}]"
+        track_name = _validate_safe_single_segment(validate_nonempty_str(raw_track, field_loc), field_loc)
+        validate_unique_item(track_name, seen, field_loc)
+        parsed.append(track_name)
     return tuple(parsed)
 
 
-def _parse_single_corpus_entry(raw_item: Any, loc: str, seen_ids: set[str]) -> LocalCorpusEntry:
+def _parse_single_corpus_entry(raw_item: Any, location: str, seen_ids: set[str]) -> LocalCorpusEntry:
     required_keys = {"id", "kind", "track", "slug", "category_id"}
     allowed_keys = required_keys | {"version", "linked_tracks"}
-    mapping = validate_mapping_keys(raw_item, required_keys, loc, allowed_keys=allowed_keys)
-    cid = validate_nonempty_str(mapping["id"], f"{loc}.id")
-    validate_unique_item(cid, seen_ids, f"{loc}.id")
-    kind = validate_nonempty_str(mapping["kind"], f"{loc}.kind")
+    mapping = validate_mapping_keys(raw_item, required_keys, location, allowed_keys=allowed_keys)
+    corpus_id = validate_nonempty_str(mapping["id"], f"{location}.id")
+    validate_unique_item(corpus_id, seen_ids, f"{location}.id")
+    kind = validate_nonempty_str(mapping["kind"], f"{location}.kind")
     if kind not in VALID_CORPUS_KINDS:
-        raise ClassificationError(f"{loc}.kind는 {sorted(VALID_CORPUS_KINDS)} 중 하나여야 합니다: {kind!r}")
-    track = validate_nonempty_str(mapping["track"], f"{loc}.track")
-    slug = validate_nonempty_str(mapping["slug"], f"{loc}.slug")
-    cat_id = validate_nonempty_str(mapping["category_id"], f"{loc}.category_id")
-    ver_raw = mapping.get("version")
+        raise ClassificationError(f"{location}.kind는 {sorted(VALID_CORPUS_KINDS)} 중 하나여야 합니다: {kind!r}")
+    track = _validate_safe_single_segment(validate_nonempty_str(mapping["track"], f"{location}.track"), f"{location}.track")
+    slug = _validate_safe_single_segment(validate_nonempty_str(mapping["slug"], f"{location}.slug"), f"{location}.slug")
+    category_id = validate_nonempty_str(mapping["category_id"], f"{location}.category_id")
+    raw_version = mapping.get("version")
     version = (
-        validate_nonempty_str(ver_raw, f"{loc}.version")
+        _validate_safe_single_segment(validate_nonempty_str(raw_version, f"{location}.version"), f"{location}.version")
         if kind in _VERSIONED_KINDS
-        else normalize_nfc(ver_raw or "").strip()
+        else normalize_nfc(raw_version or "").strip()
     )
-    linked = _parse_linked_tracks(mapping.get("linked_tracks"), track, loc) if kind in _VERSIONED_KINDS else ()
-    return LocalCorpusEntry(id=cid, kind=kind, track=track, slug=slug, category_id=cat_id, version=version, linked_tracks=linked)
+    linked = _parse_linked_tracks(mapping.get("linked_tracks"), track, location) if kind in _VERSIONED_KINDS else ()
+    return LocalCorpusEntry(
+        id=corpus_id,
+        kind=kind,
+        track=track,
+        slug=slug,
+        category_id=category_id,
+        version=version,
+        linked_tracks=linked,
+    )
 
 
 def load_local_corpus_map(path: PathLike) -> tuple[LocalCorpusEntry, ...]:
     """`config/local_corpus_map.yaml` 스키마를 엄격 검증하여 로드한다."""
-    loc = str(path)
-    doc = validate_mapping_keys(read_strict_yaml(path), {"schema_version", "corpora"}, loc)
-    validate_schema_version_one(doc, loc)
-    raw_list = validate_list(doc["corpora"], f"{loc}.corpora", nonempty=False)
+    location = str(path)
+    doc = validate_mapping_keys(read_strict_yaml(path), {"schema_version", "corpora"}, location)
+    validate_schema_version_one(doc, location)
+    raw_list = validate_list(doc["corpora"], f"{location}.corpora", nonempty=False)
     seen_ids: set[str] = set()
-    return tuple(_parse_single_corpus_entry(item, f"{loc}.corpora[{i}]", seen_ids) for i, item in enumerate(raw_list))
+    return tuple(
+        _parse_single_corpus_entry(item, f"{location}.corpora[{i}]", seen_ids)
+        for i, item in enumerate(raw_list)
+    )
 
 
 def _entry_to_dict(entry: LocalCorpusEntry) -> dict[str, Any]:
@@ -206,8 +243,8 @@ def _entry_to_dict(entry: LocalCorpusEntry) -> dict[str, Any]:
 
 def save_local_corpus_map(path: PathLike, entries: Iterable[LocalCorpusEntry]) -> Path:
     """정렬된 `LocalCorpusEntry` 목록을 원자적으로 YAML 파일에 저장한다."""
-    ordered = sorted(entries, key=lambda e: (e.kind, e.track, e.slug, e.id))
-    payload = {"schema_version": 1, "corpora": [_entry_to_dict(e) for e in ordered]}
+    ordered = sorted(entries, key=lambda entry: (entry.kind, entry.track, entry.slug, entry.id))
+    payload = {"schema_version": 1, "corpora": [_entry_to_dict(entry) for entry in ordered]}
     rendered = yaml.safe_dump(payload, allow_unicode=True, sort_keys=False)
     return atomic_write_text(path, rendered)
 
@@ -222,9 +259,25 @@ def _read_json_if_valid(path: Path) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+def _read_strict_store_index(index_path: Path) -> dict[str, Any]:  # ---- 3
+    if not index_path.is_file():
+        return {}
+    try:
+        raw = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise ClassificationError(f"{index_path}: 저장소 인덱스 JSON을 읽을 수 없습니다: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ClassificationError(f"{index_path}: 저장소 인덱스 최상위는 JSON 객체여야 합니다.")
+    return raw
+
+
 def _infer_law_category(meta: Mapping[str, Any]) -> str:
     packs = meta.get("packs")
-    first_pack = str(packs[0].get("pack") or "") if isinstance(packs, list) and packs and isinstance(packs[0], dict) else str(meta.get("pack") or "")
+    first_pack = (
+        str(packs[0].get("pack") or "")
+        if isinstance(packs, list) and packs and isinstance(packs[0], dict)
+        else str(meta.get("pack") or "")
+    )
     prefix = first_pack[:3]
     return PACK_PREFIX_TO_LAW_CATEGORY.get(prefix, "law.tax-accounting")
 
@@ -239,9 +292,9 @@ def _infer_business_category(slug: str, meta: Mapping[str, Any]) -> str:
     }:
         return hint
     lower = slug.lower()
-    if any(k in lower for k in ("usali", "호텔", "hotel", "haccp", "codex", "레지오넬라", "위생")):
+    if any(keyword in lower for keyword in ("usali", "호텔", "hotel", "haccp", "codex", "레지오넬라", "위생")):
         return "business.hotel-standards"
-    if any(k in lower for k in ("k-ics", "계리", "지급여력", "ifrs17")):
+    if any(keyword in lower for keyword in ("k-ics", "계리", "지급여력", "ifrs17")):
         return "business.actuarial-standards"
     return "business.economics-glossary"
 
@@ -260,33 +313,43 @@ def _infer_contents_category(track: str, slug: str, item_dir: Path) -> str:
     return _TRACK_DEFAULT_CONTENTS_CATEGORY.get(track, "learning.knowledge-management")
 
 
-def _collect_contents_entries(ws: Path, drive_matched_dirs: frozenset[str], all_tracks: frozenset[str]) -> list[LocalCorpusEntry]:
+def _collect_contents_entries(
+    workspace_root: Path,
+    drive_matched_dirs: frozenset[str],
+    all_tracks: frozenset[str],
+) -> list[LocalCorpusEntry]:
     entries: list[LocalCorpusEntry] = []
     for track in sorted(all_tracks):
-        cdir = ws / track / "contents"
-        if not cdir.is_dir():
+        contents_dir = workspace_root / track / "contents"
+        if not contents_dir.is_dir():
             continue
-        for sub in sorted(cdir.iterdir(), key=lambda p: normalize_nfc(p.name)):
+        for sub in sorted(contents_dir.iterdir(), key=lambda entry: normalize_nfc(entry.name)):
             if not sub.is_dir() or sub.name.startswith("."):
                 continue
             slug = normalize_nfc(sub.name)
             key = f"{track}/{slug}"
             if key in drive_matched_dirs:
                 continue
-            cat_id = _infer_contents_category(track, slug, sub)
-            entries.append(LocalCorpusEntry(id=f"contents:{key}", kind="contents", track=track, slug=slug, category_id=cat_id))
+            category_id = _infer_contents_category(track, slug, sub)
+            entries.append(LocalCorpusEntry(id=f"contents:{key}", kind="contents", track=track, slug=slug, category_id=category_id))
     return entries
 
 
 def _primary_oss_track(tracks: list[str]) -> str:
-    for tr in tracks:
-        if tr in TRACK_TO_OSS_CATEGORY:
-            return tr
+    for track_name in tracks:
+        if track_name in TRACK_TO_OSS_CATEGORY:
+            return track_name
     return "research"
 
 
-def _collect_versioned_entries(ws: Path, *, kind: str, store_name: str, id_prefix: str) -> list[LocalCorpusEntry]:
-    index_data = _read_json_if_valid(ws / store_name / "index.json")
+def _collect_versioned_entries(
+    workspace_root: Path,
+    *,
+    kind: str,
+    store_name: str,
+    id_prefix: str,
+) -> list[LocalCorpusEntry]:
+    index_data = _read_strict_store_index(workspace_root / store_name / "index.json")
     pkgs = index_data.get("packages")
     if not isinstance(pkgs, list):
         return []
@@ -296,18 +359,18 @@ def _collect_versioned_entries(ws: Path, *, kind: str, store_name: str, id_prefi
             continue
         slug = normalize_nfc(pkg.get("slug") or "").strip()
         version = normalize_nfc(pkg.get("version") or "").strip()
-        raw_tracks = [normalize_nfc(t).strip() for t in (pkg.get("tracks") or []) if normalize_nfc(t).strip()]
+        raw_tracks = [normalize_nfc(track).strip() for track in (pkg.get("tracks") or []) if normalize_nfc(track).strip()]
         if not slug or not version or not raw_tracks:
             continue
         primary = _primary_oss_track(raw_tracks)
-        cat_id = TRACK_TO_OSS_CATEGORY[primary]
+        category_id = TRACK_TO_OSS_CATEGORY[primary]
         entries.append(
             LocalCorpusEntry(
                 id=f"{id_prefix}:{slug}@{version}",
                 kind=kind,
                 track=primary,
                 slug=slug,
-                category_id=cat_id,
+                category_id=category_id,
                 version=version,
                 linked_tracks=tuple(dict.fromkeys(raw_tracks)),
             )
@@ -322,116 +385,146 @@ def discover_and_sync_local_corpus_map(
     output_path: PathLike,
 ) -> tuple[LocalCorpusEntry, ...]:
     """워크스페이스 내 비-드라이브 로컬 코퍼스·`.book-sources`·`.opensource` 패키지를 스캔해 매핑표를 원자적으로 갱신한다."""
-    ws = Path(workspace_dir).resolve()
+    workspace_root = Path(workspace_dir).resolve()
     combined = (
-        _collect_contents_entries(ws, drive_matched_dirs, all_tracks)
-        + _collect_versioned_entries(ws, kind="opensource", store_name=".opensource", id_prefix="oss")
-        + _collect_versioned_entries(ws, kind="book_source", store_name=".book-sources", id_prefix="book")
+        _collect_contents_entries(workspace_root, drive_matched_dirs, all_tracks)
+        + _collect_versioned_entries(workspace_root, kind="opensource", store_name=".opensource", id_prefix="oss")
+        + _collect_versioned_entries(workspace_root, kind="book_source", store_name=".book-sources", id_prefix="book")
     )
-    ordered = tuple(sorted(combined, key=lambda e: (e.kind, e.track, e.slug, e.id)))
+    ordered = tuple(sorted(combined, key=lambda entry: (entry.kind, entry.track, entry.slug, entry.id)))
     save_local_corpus_map(output_path, ordered)
     return ordered
 
 
-def _check_contents_on_disk(ws: Path, entry: LocalCorpusEntry) -> list[LocalCorpusFinding]:
-    cdir = ws / entry.track / "contents"
+def _check_contents_on_disk(workspace_root: Path, entry: LocalCorpusEntry) -> list[LocalCorpusFinding]:
+    contents_dir = workspace_root / entry.track / "contents"
     target_rel = f"{entry.track}/contents/{entry.slug}"
-    if not cdir.is_dir():
-        return [LocalCorpusFinding("missing_local_corpus", target_rel, "트랙 contents/ 디렉터리 없음")]
-    raw_names = {p.name for p in cdir.iterdir() if p.is_dir()}
-    target_dir = cdir / entry.slug
-    if entry.slug not in raw_names or not any(not c.name.startswith(".") for c in target_dir.iterdir()):
-        return [LocalCorpusFinding("missing_local_corpus", target_rel, "NFC 폴더 미존재 또는 내부 원문 비어 있음")]
+    if not contents_dir.is_dir():
+        return [LocalCorpusFinding(ViolationCode.MISSING_LOCAL_CORPUS, target_rel, "트랙 contents/ 디렉터리 없음")]
+    raw_names = {child.name for child in contents_dir.iterdir() if child.is_dir()}
+    target_dir = contents_dir / entry.slug
+    if entry.slug not in raw_names or not any(not child.name.startswith(".") for child in target_dir.iterdir()):
+        return [LocalCorpusFinding(ViolationCode.MISSING_LOCAL_CORPUS, target_rel, "NFC 폴더 미존재 또는 내부 원문 비어 있음")]
     return []
 
 
-def _check_versioned_on_disk(ws: Path, entry: LocalCorpusEntry) -> list[LocalCorpusFinding]:
+def _check_versioned_on_disk(workspace_root: Path, entry: LocalCorpusEntry) -> list[LocalCorpusFinding]:
     store_name = _KIND_STORE_DIR[entry.kind]
-    ver_dir = (ws / store_name / entry.slug / entry.version).resolve()
+    store_root = (workspace_root / store_name).resolve()
+    ver_dir = (store_root / entry.slug / entry.version).resolve()
     target_id = f"{store_name}/{entry.slug}/{entry.version}"
-    if not ver_dir.is_dir() or not any(ver_dir.iterdir()):
-        return [LocalCorpusFinding("missing_local_corpus", target_id, "배포 버전 소스 디렉터리 미존재 또는 비어 있음")]
+    if not ver_dir.is_relative_to(store_root) or not ver_dir.is_dir() or not any(ver_dir.iterdir()):
+        return [LocalCorpusFinding(ViolationCode.MISSING_LOCAL_CORPUS, target_id, "배포 버전 소스 디렉터리 미존재 또는 비어 있음")]
     findings: list[LocalCorpusFinding] = []
-    for ltr in entry.linked_tracks:
-        link_path = ws / ltr / store_name / entry.slug
+    for linked_track in entry.linked_tracks:
+        link_path = workspace_root / linked_track / store_name / entry.slug
         if not link_path.exists() or link_path.resolve() != ver_dir:
             findings.append(
                 LocalCorpusFinding(
-                    "missing_local_corpus",
-                    f"{ltr}/{store_name}/{entry.slug}",
+                    ViolationCode.MISSING_LOCAL_CORPUS,
+                    f"{linked_track}/{store_name}/{entry.slug}",
                     f"심볼릭 링크 누락 또는 버전 불일치 (기대: {entry.version})",
                 )
             )
     return findings
 
 
-def _check_single_entry(ws: Path, entry: LocalCorpusEntry, ctx: LocalCorpusAuditContext) -> list[LocalCorpusFinding]:
+def _check_single_entry(
+    workspace_root: Path,
+    entry: LocalCorpusEntry,
+    audit_context: LocalCorpusAuditContext,
+) -> list[LocalCorpusFinding]:
     findings: list[LocalCorpusFinding] = []
-    if entry.category_id not in ctx.subcategory_ids or entry.category_id not in ctx.subcategory_to_track:
-        findings.append(LocalCorpusFinding("unmapped_category", entry.id, f"미등록 세부분야 ({entry.category_id!r})"))
-    elif ctx.subcategory_to_track[entry.category_id] != entry.track:
-        expected_tr = ctx.subcategory_to_track[entry.category_id]
-        findings.append(LocalCorpusFinding("wrong_track", entry.id, f"트랙 불일치 (기대: {expected_tr}, 실제: {entry.track})"))
+    if entry.category_id not in audit_context.subcategory_ids or entry.category_id not in audit_context.subcategory_to_track:
+        findings.append(LocalCorpusFinding(ViolationCode.UNMAPPED_CATEGORY, entry.id, f"미등록 세부분야 ({entry.category_id!r})"))
+    elif audit_context.subcategory_to_track[entry.category_id] != entry.track:
+        expected_track = audit_context.subcategory_to_track[entry.category_id]
+        findings.append(LocalCorpusFinding(ViolationCode.WRONG_TRACK, entry.id, f"트랙 불일치 (기대: {expected_track}, 실제: {entry.track})"))
     disk_checker = _check_versioned_on_disk if entry.kind in _VERSIONED_KINDS else _check_contents_on_disk
-    findings.extend(disk_checker(ws, entry))
+    findings.extend(disk_checker(workspace_root, entry))
     return findings
 
 
 def _check_unregistered_store_dirs(
-    ws: Path,
+    workspace_root: Path,
     store_name: str,
     registered_slugs: set[str],
     detail: str,
 ) -> list[LocalCorpusFinding]:
-    store_root = ws / store_name
+    store_root = workspace_root / store_name
     if not store_root.is_dir():
         return []
-    unreg = [
-        normalize_nfc(d.name)
-        for d in sorted(store_root.iterdir())
-        if d.is_dir() and not d.name.startswith(".") and normalize_nfc(d.name) not in registered_slugs
+    unregistered_slugs = [
+        normalize_nfc(entry.name)
+        for entry in sorted(store_root.iterdir())
+        if entry.is_dir() and not entry.name.startswith(".") and normalize_nfc(entry.name) not in registered_slugs
     ]
-    return [LocalCorpusFinding("unregistered_local_corpus", f"{store_name}/{s}", detail) for s in unreg]
+    return [LocalCorpusFinding(ViolationCode.UNREGISTERED_LOCAL_CORPUS, f"{store_name}/{slug}", detail) for slug in unregistered_slugs]
+
+
+def _find_unregistered_contents_in_track(
+    workspace_root: Path,
+    track: str,
+    registered_contents: set[str],
+    drive_matched_dirs: frozenset[str],
+) -> list[LocalCorpusFinding]:
+    contents_dir = workspace_root / track / "contents"
+    if not contents_dir.is_dir():
+        return []
+    findings: list[LocalCorpusFinding] = []
+    for entry in sorted(contents_dir.iterdir()):
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        slug = normalize_nfc(entry.name)
+        key = f"{track}/{slug}"
+        if key not in drive_matched_dirs and key not in registered_contents:
+            findings.append(
+                LocalCorpusFinding(
+                    ViolationCode.UNREGISTERED_LOCAL_CORPUS,
+                    f"{track}/contents/{slug}",
+                    "local_corpus_map.yaml 미등록 로컬 코퍼스",
+                )
+            )
+    return findings
 
 
 def _check_unregistered_disk_items(
-    ws: Path,
+    workspace_root: Path,
     entries: tuple[LocalCorpusEntry, ...],
-    ctx: LocalCorpusAuditContext,
+    audit_context: LocalCorpusAuditContext,
 ) -> list[LocalCorpusFinding]:
-    reg_contents = {f"{e.track}/{e.slug}" for e in entries if e.kind == "contents"}
-    reg_oss = {e.slug for e in entries if e.kind == "opensource"}
-    reg_book = {e.slug for e in entries if e.kind == "book_source"}
+    registered_contents = {f"{entry.track}/{entry.slug}" for entry in entries if entry.kind == "contents"}
+    registered_oss_slugs = {entry.slug for entry in entries if entry.kind == "opensource"}
+    registered_book_slugs = {entry.slug for entry in entries if entry.kind == "book_source"}
     findings: list[LocalCorpusFinding] = []
-    for track in sorted(ctx.all_tracks):
-        cdir = ws / track / "contents"
-        if not cdir.is_dir():
-            continue
-        unreg = [
-            normalize_nfc(d.name)
-            for d in sorted(cdir.iterdir())
-            if d.is_dir()
-            and not d.name.startswith(".")
-            and f"{track}/{normalize_nfc(d.name)}" not in ctx.drive_matched_dirs
-            and f"{track}/{normalize_nfc(d.name)}" not in reg_contents
-        ]
+    for track in sorted(audit_context.all_tracks):
         findings.extend(
-            LocalCorpusFinding("unregistered_local_corpus", f"{track}/contents/{s}", "local_corpus_map.yaml 미등록 로컬 코퍼스")
-            for s in unreg
+            _find_unregistered_contents_in_track(
+                workspace_root, track, registered_contents, audit_context.drive_matched_dirs
+            )
         )
-    findings.extend(_check_unregistered_store_dirs(ws, ".opensource", reg_oss, "local_corpus_map.yaml 미등록 오픈소스 패키지"))
-    findings.extend(_check_unregistered_store_dirs(ws, ".book-sources", reg_book, "local_corpus_map.yaml 미등록 로컬 도서 부록 소스"))
+    findings.extend(_check_unregistered_store_dirs(workspace_root, ".opensource", registered_oss_slugs, "local_corpus_map.yaml 미등록 오픈소스 패키지"))
+    findings.extend(_check_unregistered_store_dirs(workspace_root, ".book-sources", registered_book_slugs, "local_corpus_map.yaml 미등록 로컬 도서 부록 소스"))
     return findings
 
 
 def audit_local_corpora(
     entries: tuple[LocalCorpusEntry, ...],
-    ctx: LocalCorpusAuditContext,
+    audit_context: LocalCorpusAuditContext,
 ) -> tuple[LocalCorpusFinding, ...]:
     """로컬 코퍼스·오픈소스 배정표와 `category_tree.yaml` 및 실제 디스크 간 양방향 정합성을 전수 검사한다."""
-    ws = Path(ctx.workspace_dir).resolve()
+    workspace_root = Path(audit_context.workspace_dir).resolve()
     findings: list[LocalCorpusFinding] = []
     for entry in entries:
-        findings.extend(_check_single_entry(ws, entry, ctx))
-    findings.extend(_check_unregistered_disk_items(ws, entries, ctx))
+        findings.extend(_check_single_entry(workspace_root, entry, audit_context))
+    findings.extend(_check_unregistered_disk_items(workspace_root, entries, audit_context))
     return tuple(findings)
+
+
+# ======== 노트 ========
+# 1 트랙 기본 카테고리 매핑 SSOT
+#   설명: 비존재 트랙(english)을 제거하고 실재 트랙 real-estate -> real-estate.appraisal을 포함해 17개 트랙 전체와 1:1 일치시켰다.
+# 2 경로 세그먼트 탈출 차단
+#   설명: track/slug/version/linked_tracks 필드에 '..', '/', '\\' 등 경로 탈출 문자가 유입되면 즉시 ClassificationError를 발생시킨다 (CWE-22).
+# 3 저장소 인덱스 엄격 JSON 검증
+#   설명: .opensource/index.json·.book-sources/index.json이 존재하지만 파손되었을 때 빈 목록으로 무음 스킵하지 않고 오류를 드러낸다.

@@ -163,91 +163,131 @@ doctree/
 │   ├── doctree_practice.svg                             # doctree practice 실습(Kata) 프레임워크 생성 화면 (Step 4)
 │   └── doctree_error_guard.svg                          # 경계 검증 실패 및 스냅샷 보존 가드 실행 화면
 │
-├── src/doctree/                                         # PyPA 표준 src-layout + 스스로 설명하는(Self-Documenting) 6대 도메인 패키지
+├── src/doctree/                                         # PyPA 표준 src-layout + 스스로 설명하는(Self-Documenting) 7대 도메인 패키지
 │   ├── __init__.py                                      # 패키지 버전(__version__ = "0.1.0")
-│   ├── runtime_env/                                     # [도메인 1] 런타임 환경 설정, 레이아웃 프로필·스캐폴딩·뼈대 초기화 및 4대 외부 경계 예외
-│   │   ├── workspace_settings.py                        # 고정(frozen/slots) WorkspaceSettings 및 경로·환경변수 로더
+│   ├── runtime_env/                                     # [도메인 1] 런타임 환경 설정, 원자적 I/O·YAML·HTTP·PDF·DOT 프리미티브, 스캐폴딩·초기화 및 경계 예외
+│   │   ├── atomic_io.py                                 # FileMode 열거형, 임시파일 원자적 쓰기, 심볼릭 링크 교체, flock 및 SHA-256 해시
+│   │   ├── boundary_errors.py                           # ExternalBoundary(4종)·BoundaryKind(6종)·DoctreeBoundaryError 무결합 예외 계층
+│   │   ├── dot_renderer.py                              # Graphviz DOT 라벨 정화 및 SVG 렌더링(폴백 시 False 반환)
+│   │   ├── http_client.py                               # 중립 상태 메시지·JsonHttpResponse 불변 모델 기반 JSON HTTP GET 어댑터
 │   │   ├── layout_profile_store.py                      # project_layout_profiles.yaml 스키마 검증 및 원자적 조회·갱신 저장소
-│   │   ├── project_scaffolder.py                        # 로컬 프로젝트 폴더·필수 파일·실행 스크립트·gitignore 스캐폴더 (Step 2)
+│   │   ├── lazy_loader.py                               # 무의존 PEP 562 패키지 파사드 지연 로딩 리프 헬퍼
+│   │   ├── pdf_primitives.py                            # O(1) PDF 헤더/EOF 프레이밍 검사 및 재귀 로컬 PDF 탐색
 │   │   ├── project_resetter.py                          # 비표준 항목·파생물을 비우고 순수 뼈대 + contents/ 원본만 남기는 초기화기 (Step 2)
+│   │   ├── project_scaffolder.py                        # 외재화 정준 스크립트 템플릿(scaffold_templates/) 기반 프로젝트 스캐폴더 (Step 2)
 │   │   ├── track_manifest.py                            # 트랙별 .doctree-track.yaml 언어·실행기 매니페스트 로더
-│   │   └── boundary_errors.py                           # ExternalBoundary(4종)·BoundaryKind(6종)·DoctreeBoundaryError 통합 예외 계층
+│   │   ├── workspace_settings.py                        # 고정(frozen/slots) WorkspaceSettings, KST 상수 및 경로·환경변수 로더
+│   │   └── yaml_schema.py                               # 중복 키·별칭 폭탄 차단 엄격 YAML 로더 및 공통 스키마 검증기
 │   ├── drive_sync/                                      # [도메인 2] 구글 드라이브 API 수집, 일별 스냅샷 변경 추적, 폴더 정준화 및 도서·로컬 코퍼스 트리 감사·동기화
 │   │   ├── contents_organizer.py                        # contents/ 내 PDF를 contents/<도서명>/<도서명>.pdf 평탄·NFC 규격으로 정준 배치(--flatten 포함)
 │   │   ├── drive_pdf_fetcher.py                         # Google Drive API v3(about.get, files.list) 연동 및 DrivePdfRecord 생성
-│   │   ├── local_corpus_auditor.py                      # 비-드라이브 로컬 코퍼스(법령·국가기준·용어집) 및 버전 고정 오픈소스(.opensource) 매핑 동기화·양방향 검증기
+│   │   ├── local_corpus_auditor.py                      # ViolationCode(StrEnum) 기반 로컬 코퍼스·오픈소스 매핑 동기화·양방향 검증기
 │   │   ├── snapshot_diff_tracker.py                     # KST 자정 기준 스냅샷 원자적 저장 및 5종 변경(Changes) 비교기
-│   │   ├── workspace_sync_engine.py                     # 로컬 contents/ 고속 해시 스캔, 3-Way 정합성 대조(sync) 및 청크 스트리밍 가져오기(pull) (Step 1)
-│   │   └── workspace_tree_auditor.py                    # category_tree.yaml 분류 그래프 기반 미배치 일괄 배치(pull --missing), 정합성 검증(audit --tree) 및 결함 주입 자가진단(--self-check)
+│   │   ├── workspace_sync_engine.py                     # PullOptions·고속 해시 스캔·3-Way 정합성 대조(sync) 및 청크 스트리밍 가져오기(pull) (Step 1)
+│   │   └── workspace_tree_auditor.py                    # category_tree.yaml 분류 그래프 기반 미배치 일괄 배치(pull --missing), 정합성 검증(audit --tree) 및 자가진단(--self-check)
 │   ├── content_taxonomy/                                # [도메인 3] 고정 카테고리 분류 체계 검증, 중복·파일명 린터, 실습 빌더 및 스니펫 레지스트리
-│   │   ├── category_classifier.py                       # 중복 키 방지 YAML 파서(_UniqueKeySafeLoader) 및 파일 ID 분류기
+│   │   ├── category_classifier.py                       # yaml_schema 기반 고정 분류표 로더 및 파일 ID 분류기
 │   │   ├── duplicate_and_naming_linter.py               # SHA-256 완전 중복·동명 이종 파일·확장자/접두어/공백 점검 순수 함수
 │   │   ├── practice_kata_builder.py                     # content_data/ 장·절 그룹핑 및 practice/ 실습 코드·테스트 생성기 (Step 4)
-│   │   └── snippet_registry.py                          # [[snippet]] / @snippet 추출, SHA-256 인간 검증 및 블로그 포스트 내보내기
-│   ├── pdf_threat_audit/                                # [도메인 4] 로컬 PDF 정적 바이트 분석, 외부 위협 인텔리전스 연동 및 페이지별 파서
-│   │   ├── pdf_byte_inspector.py                        # PDF 헤더(%PDF-)·종료(%%EOF)·6종 위험 실행 태그 슬라이딩 윈도우 스캐너
-│   │   ├── pdf_page_ingestor.py                         # 페이지별 마크다운·크롭 PNG·DOT SVG 추출 및 원본 PDF 5대 동일성 검증기 (Step 3)
-│   │   └── threat_intel_client.py                       # ThreatIntelProvider Protocol (VirusTotal v3 · MetaDefender v4 · OTX v1)
-│   ├── pipeline/                                        # [도메인 5] Apple Vision OCR · 2단 VLM 정제 · 통합 섹션 IR 구조화 및 9-Rule 검증 파이프라인
+│   │   └── snippet_registry.py                          # file_lock 보호 [[snippet]] / @snippet 추출, SHA-256 인간 검증 및 블로그 포스트 내보내기
+│   ├── pdf_threat_audit/                                # [도메인 4] 로컬 PDF 정적 바이트 분석 및 외부 위협 인텔리전스 연동
+│   │   ├── pdf_audit_models.py                          # PDF 보안 감사 공용 불변 모델(VerdictStatus·VtVerdict·PdfByteInspection·LocalPdfAudit·ThreatIntelProvider)
+│   │   ├── pdf_byte_inspector.py                        # PDF 헤더(%PDF-)·종료(%%EOF)·#XX 이스케이프·/ObjStm zlib 해제·6종 위험 태그 스캐너
+│   │   └── threat_intel_client.py                       # ThreatIntelProvider 주입 지원(VirusTotal v3 · MetaDefender v4 · OTX v1) 및 락 기반 캐시
+│   ├── pipeline/                                        # [도메인 5] PDF 파싱 · Apple Vision OCR · 2단 VLM 정제 · 통합 섹션 IR 구조화 및 9-Rule 검증 파이프라인
+│   │   ├── book_structurer.py                           # 정제된 페이지 마크다운을 장·절 단위 섹션 IR로 병합·구조화하는 빌더
+│   │   ├── code_syntax_validator.py                     # 다언어(Python/SQL/C++/Java/JSON) 구문·AST·호모글리프 OCR 오타 검증기
+│   │   ├── formula_validator.py                         # LaTeX 수식 블록·인라인 짝·이항 연산자·미닫힌 문법 검증기
+│   │   ├── lexical_diff.py                              # Stage 1-B 평문 정제, 어휘 보존율 검증 및 마크다운 역변환기
 │   │   ├── ocr_pdf.swift                                # macOS PDFKit + Apple Vision 네이티브 한국어·영문 고속 OCR 스위프트 스크립트
+│   │   ├── pdf_page_ingestor.py                         # 페이지별 마크다운·크롭 PNG·DOT SVG 추출 및 원본 PDF 5대 동일성 검증기 (Step 3)
+│   │   ├── reading_order_metrics.py                     # 앵커 읽기 순서(Kendall tau/LCS)·수치 정렬·텍스트 정규화 지표 모듈
+│   │   ├── section_ir.py                                # 통합 섹션형 .txt IR 파서·디렉터리 탐색·검증기 및 레거시 .py 마이그레이터
+│   │   ├── two_stage_vlm.py                             # 2단 VLM 대조 정제(.ocr.txt -> .vlm.txt -> .md) 및 1회 국소 자기교정 오케스트레이터
+│   │   ├── verify_rules.py                              # RuleId(StrEnum)·AutoPageVerdict·전사 품질 게이트(R1~R9) 및 프로젝트 IR 검증기
 │   │   ├── vision_ocr.py                                # 페이지별 Apple Vision OCR 구동·진행 상태 집계·키워드 검색·전체 마크다운 병합기
-│   │   ├── vlm_prompts.py                               # Stage 1-B 시각 교정 및 Stage 2 구조화 마크다운 전사용 프롬프트 빌더
-│   │   ├── two_stage_vlm.py                             # 2단 VLM 대조 정제(.ocr.txt -> .vlm.txt -> .md) 및 1회 국소 자기교정 파이프라인
-│   │   ├── verify_rules.py                              # 전사 품질 게이트(코드 구문, 수식 LaTeX, 표 구조, 앵커 읽기 순서, 반복 루프) 검증기
-│   │   ├── section_ir.py                                # 통합 섹션형 .txt IR 파서·검증기 및 레거시 .py 데이터 모듈 마이그레이터
-│   │   └── book_structurer.py                           # 정제된 페이지 마크다운을 장·절 단위 섹션 IR로 병합·구조화하는 빌더
+│   │   ├── vlm_client.py                                # VlmClient 프로토콜·VlmCallResult 및 Gemini VLM API 어댑터
+│   │   └── vlm_prompts.py                               # Stage 1-B 시각 교정 및 Stage 2 구조화 마크다운 전사용 프롬프트 빌더·공유 정규식
 │   ├── reference_hub/                                   # [도메인 6] 234권 연계 공식문서·국제/국가 표준·업스트림 최신 릴리즈 허브
-│   │   ├── registry_models.py                           # freeride/references/registry.yaml SSOT 모델·234권 파서·결합기
-│   │   ├── release_manager.py                           # GitHub Releases/Tags·kernel.org 최신 안정 릴리즈 조회·안전 tar 전개·원자적 current 교체
-│   │   └── index_renderer.py                            # 공개 OFFICIAL_DOCS_AND_SOURCES.md·index.json 생성기 및 키워드 통합 검색기
-│   └── doctree_cli/                                     # [도메인 7] CLI 명령 디스패처(19개 서브커맨드) 및 Rich 터미널 렌더러
-│       ├── command_dispatcher.py                        # argparse 서브커맨드(help/auth/status/classify/update/audit/layout/sync/pull/organize/ocr/vlm/validate/migrate/scaffold/parse/practice/snippet/oss)
-│       ├── oss_cli_handlers.py                          # doctree oss (find/render/check/sync) 서브커맨드 파서 및 사람/JSON 핸들러
-│       └── terminal_tree_renderer.py                    # 고정 분류 트리 포매터 및 드라이브 스토리지 대시보드 렌더러
+│   │   ├── archive_installer.py                         # 안전 tar 전개(경로 이탈·특수 파일 차단) 및 원자적 current 심볼릭 링크 설치기
+│   │   ├── https_transport.py                           # SafeHttpsRedirectHandler(HTTPS 강제·토큰 제거)·주입 가능 Opener HTTP 클라이언트
+│   │   ├── index_renderer.py                            # 단일 스냅샷(HubIndexSnapshot) 기반 공개 마크다운·JSON 인덱스 생성기 및 통합 검색기
+│   │   ├── registry_models.py                           # MappingProxyType 불변 registry.yaml SSOT 모델·safe_version_dirname·슬러그 경계 격리
+│   │   └── release_manager.py                           # GitHub Releases/Tags·kernel.org 최신 안정 릴리즈 조회·동기화 및 레지스트리 갱신기
+│   └── doctree_cli/                                     # [도메인 7] CLI 파사드·책임별 서브핸들러(19개 서브커맨드) 및 Rich 터미널 렌더러
+│       ├── audit_cli_handlers.py                        # 오프라인 분류(classify) 및 보안·트랙·분류 그래프 다단계 감사(audit) 핸들러
+│       ├── cli_runtime.py                               # 단방향 CliRuntimeContext·경계 예외 데코레이터·stderr 출력·SIGPIPE 안전 종료·도움말 포매터
+│       ├── command_dispatcher.py                        # 비캐싱 PEP 562 CLI 파사드 진입점 및 19개 서브커맨드 파서 조립·단방향 컨텍스트 주입
+│       ├── drive_cli_handlers.py                        # Google Drive OAuth 인증·계정 상태·스냅샷 갱신(auth/status/update) 핸들러
+│       ├── drive_sync_cli_handlers.py                   # 로컬 워크스페이스 3-Way 동기화·도서 배치·평탄화(sync/pull/organize) 핸들러
+│       ├── oss_cli_handlers.py                          # doctree oss (find/render/check/sync) 명명 cmd_oss_* 핸들러 및 지연 --registry 해석
+│       ├── pipeline_cli_handlers.py                     # 파이프라인 서브커맨드(ocr/vlm/validate/migrate/parse) CLI 어댑터
+│       ├── terminal_tree_renderer.py                    # 고정 분류 트리 포매터, NO_COLOR/PTY 대응 콘솔 및 드라이브 스토리지 대시보드 렌더러
+│       └── workspace_cli_handlers.py                    # 워크스페이스 서브커맨드(layout/scaffold/practice/snippet) 핸들러 및 파서 등록
 │
 └── tests/                                               # src/doctree/ 와 1:1 대칭되는 테스트 모듈 + 선언형 명세(.feature/.yaml)
     ├── runtime_env/
-    │   ├── test_workspace_settings.py                   # 환경 설정, 1:1 대칭 구조, 의존성·문서 무결성 검증
+    │   ├── test_atomic_io.py                            # FileMode·원자적 쓰기·심볼릭 링크 교체·flock·SHA-256 검증
+    │   ├── test_boundary_errors.py                      # 4대 외부 경계 예외 계층, KST 자정, NFD↔NFC, 저장소 실제 데이터 계약 검증
+    │   ├── test_dot_renderer.py                         # DOT 라벨 정화 및 Graphviz 실패 폴백 False 반환 검증
+    │   ├── test_http_client.py                          # JsonHttpResponse 중립 404/오류 메시지 및 주입 Opener 검증
     │   ├── test_layout_profile_store.py                 # project_layout_profiles.yaml 스키마 및 doctree layout CLI 입출력 검증
-    │   ├── test_project_scaffolder.py                   # 프로필별 디렉토리·필수 파일·스크립트 스캐폴딩 및 검증 테스트 (Step 2)
+    │   ├── test_lazy_loader.py                          # PEP 562 지연 로딩 리프 헬퍼 및 무순환 임포트 검증
+    │   ├── test_pdf_primitives.py                       # O(1) PDF 프레이밍 검사 및 재귀 PDF 탐색 검증
     │   ├── test_project_resetter.py                     # 순수 뼈대 초기화(--reset [--apply])·원본 데이터 보존·보호 경로 가드 검증
+    │   ├── test_project_scaffolder.py                   # 정준 스크립트 CWE-59·GREP_OPTIONS·SQL 주석·FREERIDE_TRACK_ROOT·스캐폴딩 검증
     │   ├── test_track_manifest.py                       # .doctree-track.yaml 스키마·언어·실행기 로더 검증
-    │   └── test_boundary_errors.py                      # 4대 외부 경계 예외 계층, KST 자정, NFD↔NFC, 저장소 실제 데이터 계약 검증
+    │   ├── test_workspace_settings.py                   # 환경 설정, 1:1 대칭 구조, 파사드 완전성, 암묵적 패키지 순환 0건·피트니스 검증
+    │   └── test_yaml_schema.py                          # 엄격 YAML 파싱(중복 키·중립 오류 문구) 및 스키마 검증 헬퍼 테스트
     ├── drive_sync/
     │   ├── drive_api_cassettes.yaml                     # [선언형 명세] Google Drive API v3 about.get & files.list 페이지네이션 카세트
     │   ├── test_contents_organizer.py                   # contents/<도서명>/<도서명>.pdf 평탄·NFC 디렉토리 정준화(--flatten 포함) 검증
     │   ├── test_drive_pdf_fetcher.py                    # OAuth/서비스 계정 인증, 폴더 트리 해석, 슬래시 파일명, 카세트 통합 검증
     │   ├── test_local_corpus_auditor.py                 # 로컬 코퍼스·버전 고정 오픈소스(.opensource) 매핑 로드·동기화·양방향 검증 테스트
     │   ├── test_snapshot_diff_tracker.py                # 스냅샷 원자적 저장, 동일 일자 덮어쓰기, 5종 Diff 및 변경 여부 검증
-    │   ├── test_workspace_sync_engine.py                # 고속 로컬 해시 캐시, 3-Way 비교(sync) 및 청크 스트리밍 다운로드(pull) 검증 (Step 1)
+    │   ├── test_workspace_sync_engine.py                # PullOptions·고속 로컬 해시 캐시, 3-Way 비교(sync) 및 청크 스트리밍 다운로드(pull) 검증
     │   └── test_workspace_tree_auditor.py               # category_tree.yaml 분류 그래프 매핑·pull --missing·정합성 감사·자가진단 검증
     ├── content_taxonomy/
     │   ├── test_category_classifier.py                  # 스키마 경계값, 중복 키/ID 차단, 엄격/비엄격 분류 검증
-    │   ├── test_duplicate_and_naming_linter.py          # 5종 WarningKind 정렬, 정규화, 입력 변경 여부 검증
-    │   ├── test_practice_kata_builder.py                # 장·절별 practice/ 실습 패키지(README.md, PITFALLS.md, main.*, test.*) 생성 검증 (Step 4)
-    │   └── test_snippet_registry.py                     # 스니펫 마커 추출, SHA-256 검증 상태 전이 및 블로그 내보내기 검증
+    │   ├── test_duplicate_and_naming_linter.py          # 5종 WarningKind 정렬, 대소문자/공백 Copy of 정규화 일치, 입력 무변이 검증
+    │   ├── test_practice_kata_builder.py                # 장·절별 practice/ 실습 패키지(README.md, PITFALLS.md, main.*, test.*) 생성 검증
+    │   └── test_snippet_registry.py                     # file_lock 동시성·동적 KST 날짜·스니펫 마커 추출·SHA-256 검증 및 블로그 내보내기 검증
     ├── pdf_threat_audit/
     │   ├── http_cassettes.yaml                          # [선언형 명세] VirusTotal v3 · MetaDefender v4 · OTX v1 HTTP 응답 카세트
-    │   ├── test_pdf_byte_inspector.py                   # 청크 경계(1MB) 분할 위험 태그 탐지, 헤더/EOF 손상, 심볼릭 링크 중복 제거
-    │   ├── test_pdf_page_ingestor.py                    # 페이지별 PDF 파싱, DOT SVG 렌더링 및 5대 동일성 기계 검증 테스트 (Step 3)
-    │   └── test_threat_intel_client.py                  # 로컬 루프백(127.0.0.1) 실제 TCP HTTP 서버 연동 및 캐시 원자성 검증
+    │   ├── test_pdf_audit_models.py                     # PDF 감사 불변 모델(VerdictStatus·VtVerdict.is_flagged·PdfByteInspection·LocalPdfAudit) 검증
+    │   ├── test_pdf_byte_inspector.py                   # 청크 경계(1MB)·#XX 이스케이프·/ObjStm zlib 위험 태그 탐지, 메타모픽·차분 검증
+    │   └── test_threat_intel_client.py                  # ThreatIntelProvider DIP 주입·로컬 루프백 HTTP 연동·SSRF 차단·캐시 원자성 검증
     ├── pipeline/
-    │   ├── test_vision_ocr.py                           # Apple Vision OCR 래퍼·현황 집계·검색·내보내기 검증
-    │   ├── test_vlm_prompts.py                          # 2단 VLM 프롬프트 템플릿 및 다언어 렌더링 검증
+    │   ├── test_book_structurer.py                      # 페이지 마크다운 장·절 병합 및 포함율 검증
+    │   ├── test_code_syntax_validator.py                # 다언어 코드 구문 및 호모글리프 오타 진단 단위 검증
+    │   ├── test_formula_validator.py                    # LaTeX 수식 블록·인라인 짝·이항 연산자 경계 검증
+    │   ├── test_lexical_diff.py                         # Stage 1-B 평문 정제 및 어휘 보존율 경계 검증
+    │   ├── test_pdf_page_ingestor.py                    # O(1) 프레이밍 기반 PDF 파싱, parallel_layout_ok 직렬화 및 5대 동일성 검증 (Step 3)
+    │   ├── test_reading_order_metrics.py                # 앵커 읽기 순서 지표 및 수치 근접도 검증
+    │   ├── test_section_ir.py                           # 통합 섹션 .txt IR 파싱·합성 패키지 sys.modules 무누출·마이그레이션 검증
     │   ├── test_two_stage_vlm.py                        # 2단 VLM 정제·Lexical Diff·국소 자기교정 루프 검증
-    │   ├── test_verify_rules.py                         # 전사 품질 규칙(수식·표·코드·앵커 순서·반복 루프) 검증
-    │   ├── test_section_ir.py                           # 통합 섹션 .txt IR 파싱·검증·마이그레이션 검증
-    │   └── test_book_structurer.py                      # 페이지 마크다운 장·절 병합 및 포함율 검증
+    │   ├── test_verify_rules.py                         # RuleId·AutoPageVerdict.with_test·전사 품질 규칙 및 프로젝트 IR 검증
+    │   ├── test_vision_ocr.py                           # Apple Vision OCR 래퍼·현황 집계·검색·내보내기 검증
+    │   ├── test_vlm_client.py                           # VlmClient 프로토콜·VlmCallResult 및 Gemini 어댑터 단위 검증
+    │   └── test_vlm_prompts.py                          # 2단 VLM 프롬프트 템플릿 및 공유 정규식 검증
     ├── reference_hub/
-    │   ├── test_registry_models.py                      # registry.yaml 로드·234권 전수 매핑·심볼릭 링크 진단 검증
-    │   ├── test_release_manager.py                      # 최신 릴리즈 조회·프리릴리즈 필터·tar 경로 이탈 차단·원자적 동기화 검증
-    │   └── test_index_renderer.py                       # 공개 마크다운·JSON 인덱스 생성·상태 분류·키워드 검색 검증
+    │   ├── test_archive_installer.py                    # tar 경로 이탈·심볼릭 링크 차단 및 원자적 current 교체 검증
+    │   ├── test_https_transport.py                      # SafeHttpsRedirectHandler·토큰 제거·주입 Opener 다운로드 한도 검증
+    │   ├── test_index_renderer.py                       # 단일 스캔 스냅샷·다중 세그먼트 store_root·무네트워크 임포트·키워드 검색 검증
+    │   ├── test_registry_models.py                      # MappingProxyType 불변성·NFC 슬러그 격리·safe_version_dirname·234권 매핑 검증
+    │   └── test_release_manager.py                      # 최신 릴리즈 조회·프리릴리즈 필터·주입 Opener·원자적 동기화 검증
     └── doctree_cli/
         ├── doctree_workflows.feature                    # [선언형 명세] pytest-bdd 한글 Gherkin 실행 가능한 워크플로 시나리오 5종
         ├── cli_golden_transcripts.yaml                  # [선언형 명세] 실제 .venv/bin/doctree 바이너리 E2E 골든 트랜스크립트 14종
+        ├── test_audit_cli_handlers.py                   # audit Pairwise·--tree --fast --track·classify 지연 오버라이드 검증
+        ├── test_cli_runtime.py                          # NO_COLOR=1 PTY ANSI 0건·stderr 분리·SIGPIPE·CliRuntimeContext·0 백도어 검증
         ├── test_command_dispatcher.py                   # 전 CLI 서브커맨드 단위·통합·BDD·서브프로세스 E2E 검증
-        ├── test_oss_cli_handlers.py                     # doctree oss (find/render/check/sync) CLI 통합 검증
-        └── test_terminal_tree_renderer.py               # 터미널 분류 트리 및 계정 대시보드 렌더링 검증
+        ├── test_drive_cli_handlers.py                   # auth/status/update 경계·Rich 마크업 안전성·파사드 비섀도잉 검증
+        ├── test_drive_sync_cli_handlers.py              # sync/pull/organize 3-Way 비교·인자 검증·단일 배치 검증
+        ├── test_oss_cli_handlers.py                     # doctree oss (find/render/check/sync) Pairwise·WORKSPACE_DIR 지연 해석·명명 cmd_oss_* 검증
+        ├── test_pipeline_cli_handlers.py                # ocr/vlm/validate/migrate/parse CLI 서브핸들러 단위·통합 검증
+        ├── test_terminal_tree_renderer.py               # 터미널 분류 트리, NO_COLOR 콘솔 및 마크업 이스케이프 대시보드 검증
+        └── test_workspace_cli_handlers.py               # scaffold Pairwise 조합·layout/practice/snippet CLI 서브핸들러 검증
 ```
 
 ### 4.2 산출물(`snapshots/`) 및 고정 분류 설정(`config/`) 운영 규칙

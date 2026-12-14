@@ -1,21 +1,24 @@
 # ---
 # title: layout_profile_store
-# description: 프로젝트 레이아웃 프로필 YAML의 스키마 검증과 원자적 입출력 저장소
+# description: 프로젝트 레이아웃 프로필 YAML의 스키마 검증과 배타 락 원자적 입출력 저장소
 # authors: [coralstay]
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-12-11'
+# updated_date: '2026-12-12'
 # ---
-# [왜] 프로젝트 유형별(handcrafted·toolchain) 표준 디렉토리·필수 파일·gitignore 규격을 단일 YAML SSOT로 검증·입출력한다.
-# [동작] 중복 키 차단 YAML 로더로 project_layout_profiles.yaml을 검증하고 조회·원자적 수정(get/set/add/remove)을 제공한다.
+# [왜] 프로젝트 유형별(handcrafted·toolchain) 표준 디렉토리·필수 파일·gitignore 규격을 단일 YAML SSOT로 검증하고,
+#   공통 엄격 YAML 로더·검증기는 yaml_schema.py로 분리해 타 도메인에 레이아웃 문구가 누수되지 않도록 한다.
+#   참고: 『Code Complete 2』 Ch.8(방어적 프로그래밍), 『데이터 중심 어플리케이션 설계』 Ch.7(Lost Update 방지),
+#   『만들면서 배우는 클린아키텍처』 Ch.4(Dependency Rule), YAML 1.2.2 §7.1, CWE-22/CWE-776.
+# [동작] yaml_schema의 엄격 로더·검증기로 project_layout_profiles.yaml을 검증하고,
+#   fcntl.flock 배타 락 아래에서 원자적 수정(set/add/remove)과 포맷 직렬화(yaml/json/lines)를 수행한다.
 # [확인] tests/runtime_env/test_layout_profile_store.py 단위·상태머신·Hypothesis 테스트 통과.
 # [한계] save_layout_profiles는 safe_dump를 사용하므로 YAML 내부 사용자 주석은 저장 시 재정규화된다.
-"""프로젝트 레이아웃 프로필(config/project_layout_profiles.yaml) 스키마 검증, 공통 YAML 검증기 및 원자적 입출력 저장소."""
+"""프로젝트 레이아웃 프로필(config/project_layout_profiles.yaml) 스키마 검증 및 원자적 입출력 저장소."""
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from types import MappingProxyType
@@ -23,8 +26,20 @@ from typing import Any, Final
 
 import yaml
 
+from doctree.runtime_env.atomic_io import atomic_write_text, file_lock
 from doctree.runtime_env.boundary_errors import ClassificationError, SnapshotStorageError
-from doctree.runtime_env.workspace_settings import PathLike, atomic_write_text, normalize_nfc
+from doctree.runtime_env.workspace_settings import PathLike
+from doctree.runtime_env.yaml_schema import (
+    IDENTIFIER_RE,
+    read_strict_yaml,
+    validate_identifier,
+    validate_list,
+    validate_mapping_keys,
+    validate_nonempty_str,
+    validate_safe_relative_path,
+    validate_schema_version_one,
+    validate_unique_item,
+)
 
 __all__ = [
     "ALL_PROFILE_FIELDS",
@@ -47,33 +62,10 @@ __all__ = [
     "validate_list",
     "validate_mapping_keys",
     "validate_nonempty_str",
+    "validate_safe_relative_path",
     "validate_schema_version_one",
     "validate_unique_item",
 ]
-
-
-class _UniqueKeySafeLoader(yaml.SafeLoader):  # ---- 1
-    """YAML 기본 안전 타입을 유지하면서 중복 키 덮어쓰기를 ClassificationError로 차단한다."""
-
-    __slots__ = ()
-
-    def construct_mapping(self, node, deep=False):
-        self.flatten_mapping(node)
-        result = {}
-        for key_node, value_node in node.value:
-            key = self.construct_object(key_node, deep=deep)
-            try:
-                if key in result:
-                    raise ClassificationError(
-                        f"YAML 중복 키 {key!r} (줄 {key_node.start_mark.line + 1})"
-                    )
-                result[key] = self.construct_object(value_node, deep=deep)
-            except TypeError as exc:
-                raise ClassificationError("YAML 매핑 키는 단일 값이어야 합니다.") from exc
-        return result
-
-
-IDENTIFIER_RE: Final[re.Pattern[str]] = re.compile(r"[a-z][a-z0-9]*(?:[._-][a-z0-9]+)*\Z")
 
 SCALAR_FIELDS: Final[tuple[str, ...]] = ("content_dir", "content_data_dir", "practice_dir")
 LIST_FIELDS: Final[tuple[str, ...]] = ("directories", "required_files", "gitignore_entries")
@@ -81,120 +73,11 @@ ALL_PROFILE_FIELDS: Final[frozenset[str]] = frozenset(SCALAR_FIELDS + LIST_FIELD
 REQUIRED_PROFILE_FIELDS: Final[frozenset[str]] = frozenset(LIST_FIELDS)
 OUTPUT_FORMATS: Final[tuple[str, ...]] = ("yaml", "json", "lines")
 
-MANDATORY_PROFILE_DIRECTORIES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({  # ---- 2
+MANDATORY_PROFILE_DIRECTORIES: Final[Mapping[str, tuple[str, ...]]] = MappingProxyType({  # ---- 1
     "handcrafted": ("content_data", "contents", "practice", "scripts", "tips", ".opensource", ".book-sources"),
 })
 
-
-def read_strict_yaml(path: PathLike) -> Any:  # ---- 3
-    """중복 키를 허용하지 않는 안전 YAML 로더(_UniqueKeySafeLoader)로 설정 파일을 읽는다."""
-    target = Path(path)
-    try:
-        with target.open(encoding="utf-8") as stream:
-            return yaml.load(stream, Loader=_UniqueKeySafeLoader)
-    except ClassificationError as exc:
-        raise ClassificationError(f"{target}: {exc}") from exc
-    except (OSError, UnicodeError, yaml.YAMLError) as exc:
-        raise ClassificationError(f"{target}: 레이아웃 YAML 설정을 읽을 수 없습니다: {exc}") from exc
-
-
-def validate_mapping_keys(
-    value: Any,
-    required_keys: set[str] | frozenset[str],
-    location: str,
-    *,
-    allowed_keys: set[str] | frozenset[str] | None = None,
-    object_label: str = "매핑 객체",
-) -> dict[str, Any]:
-    """입력 값이 dict이며 필수 키와 허용 키 집합을 정확히 충족하는지 검증한다."""
-    if not isinstance(value, dict):
-        raise ClassificationError(f"{location}: {object_label}여야 합니다.")
-    permitted = required_keys if allowed_keys is None else allowed_keys
-    actual = set(value.keys())
-    missing = required_keys - actual
-    extra = actual - permitted
-    if missing or extra:
-        details: list[str] = []
-        if missing:
-            details.append(f"필수 필드 누락: {', '.join(sorted(missing))}")
-        if extra:
-            details.append(f"허용하지 않는 필드: {', '.join(sorted(map(str, extra)))}")
-        raise ClassificationError(f"{location}: {'; '.join(details)}")
-    return value
-
-
-def validate_schema_version_one(mapping: Mapping[str, Any], location: str) -> None:
-    """YAML 문서의 schema_version 필드가 정확히 정수 1(bool 제외)인지 검증한다."""
-    if type(mapping.get("schema_version")) is not int or mapping["schema_version"] != 1:
-        raise ClassificationError(f"{location}.schema_version: 지원하는 버전은 정수 1입니다.")
-
-
-def validate_nonempty_str(
-    value: Any,
-    location: str,
-    *,
-    normalize: bool = True,
-) -> str:
-    """비어 있지 않은 문자열인지 검증하고 옵션에 따라 NFC 정규화·앞뒤 공백 제거를 수행한다."""
-    if not isinstance(value, str) or not value.strip():
-        raise ClassificationError(f"{location}: 비어 있지 않은 문자열이어야 합니다.")
-    return normalize_nfc(value.strip()) if normalize else value
-
-
-def validate_identifier(
-    value: Any,
-    location: str,
-    *,
-    error_message: str,
-    normalize: bool = False,
-) -> str:
-    """영문 소문자 시작 식별자 정규식(IDENTIFIER_RE)을 충족하는지 검증한다."""
-    text = validate_nonempty_str(value, location, normalize=normalize)
-    if not IDENTIFIER_RE.fullmatch(text):
-        raise ClassificationError(f"{location}: {error_message}")
-    return text
-
-
-def validate_list(
-    value: Any,
-    location: str,
-    *,
-    nonempty: bool = False,
-    list_label: str = "목록",
-) -> list[Any]:
-    """입력 값이 리스트(및 nonempty 지정 시 비어 있지 않음)인지 검증한다."""
-    if not isinstance(value, list) or (nonempty and not value):
-        qualifier = "비어 있지 않은 " if nonempty else ""
-        raise ClassificationError(f"{location}: {qualifier}{list_label}이어야 합니다.")
-    return value
-
-
-def validate_unique_item(
-    value: str,
-    seen: set[str],
-    location: str,
-    *,
-    duplicate_label: str = "중복 값",
-) -> None:
-    """NFC 정규화 기준으로 집합 내 중복 여부를 검사하고 seen에 등록한다."""
-    normalized = normalize_nfc(value)
-    if normalized in seen:
-        raise ClassificationError(f"{location}: {duplicate_label} {value!r}")
-    seen.add(normalized)
-
-
-def _validate_safe_relative_path(value: Any, location: str) -> str:  # ---- 4
-    """프로젝트 루트 내부의 안전한 상대 경로인지 검증한다 (절대 경로·상위 디렉터리 탈출 '..'·단독 '.'·빈 세그먼트·역슬래시·제어문자 차단)."""
-    text = validate_nonempty_str(value, location)
-    if (
-        "\\" in text
-        or not text.isprintable()
-        or any(part != part.strip() or not part.strip(".") for part in text.split("/"))
-    ):
-        raise ClassificationError(
-            f"{location}: 프로젝트 루트 내부의 안전한 상대 경로여야 합니다: {value!r}"
-        )
-    return text
+_validate_safe_relative_path = validate_safe_relative_path
 
 
 def _validate_unique_str_list(
@@ -206,10 +89,10 @@ def _validate_unique_str_list(
     items = validate_list(raw_list, location, nonempty=True, list_label="문자열 목록")
     seen: set[str] = set()
     clean_list: list[str] = []
-    for idx, item in enumerate(items):
-        item_loc = f"{location}[{idx}]"
+    for index, item in enumerate(items):
+        item_loc = f"{location}[{index}]"
         norm_item = (
-            _validate_safe_relative_path(item, item_loc)
+            validate_safe_relative_path(item, item_loc)
             if require_safe_relative_path
             else validate_nonempty_str(item, item_loc)
         )
@@ -229,7 +112,7 @@ def _validate_single_profile(raw_profile: Any, profile_location: str) -> dict[st
     clean_profile: dict[str, Any] = {}
     for scalar_field in SCALAR_FIELDS:
         if scalar_field in raw_profile:
-            clean_profile[scalar_field] = _validate_safe_relative_path(
+            clean_profile[scalar_field] = validate_safe_relative_path(
                 raw_profile[scalar_field], f"{profile_location}.{scalar_field}"
             )
     for list_field in LIST_FIELDS:
@@ -244,14 +127,14 @@ def _validate_single_profile(raw_profile: Any, profile_location: str) -> dict[st
 def _validate_mandatory_directories(profile_name: str, profile: Mapping[str, Any], location: str) -> None:
     """MANDATORY_PROFILE_DIRECTORIES에 고정된 최상위 디렉토리가 프로필 directories에서 빠지지 않았는지 검증한다."""
     mandatory = MANDATORY_PROFILE_DIRECTORIES.get(profile_name, ())
-    missing = [d for d in mandatory if d not in profile["directories"]]
+    missing = [required_dir for required_dir in mandatory if required_dir not in profile["directories"]]
     if missing:
         raise ClassificationError(
             f"{location}.directories: {profile_name} 프로필의 필수 디렉토리는 제거할 수 없습니다: {', '.join(missing)}"
         )
 
 
-def validate_layout_profiles(data: Any, location: str = "project_layout_profiles.yaml") -> dict[str, Any]:  # ---- 5
+def validate_layout_profiles(data: Any, location: str = "project_layout_profiles.yaml") -> dict[str, Any]:  # ---- 2
     """레이아웃 프로필 YAML 문서를 검증하고 NFC 정규화된 사전을 반환한다."""
     root = validate_mapping_keys(
         data,
@@ -293,8 +176,8 @@ def load_layout_profiles(path: PathLike) -> dict[str, Any]:
     return validate_layout_profiles(raw, str(target))
 
 
-def save_layout_profiles(data: dict[str, Any], path: PathLike) -> Path:  # ---- 6
-    """레이아웃 프로필 데이터를 검증한 뒤 임시 파일(.tmp) + replace로 원자적으로 저장한다."""
+def save_layout_profiles(data: dict[str, Any], path: PathLike) -> Path:  # ---- 3
+    """레이아웃 프로필 데이터를 검증한 뒤 고유 임시 파일 + replace로 원자적으로 저장한다."""
     target = Path(path)
     validated = validate_layout_profiles(data, str(target))
     rendered = (
@@ -341,20 +224,23 @@ def _format_as_lines(value: Any) -> str:
     return "".join(f"{key}\n" for key in keys)
 
 
-def format_layout_value(value: Any, fmt: str = "yaml") -> str:
+def format_layout_value(value: Any, output_format: str = "yaml", *, fmt: str | None = None) -> str:
     """조회된 레이아웃 값을 yaml, json, lines 포맷 문자열로 직렬화한다."""
-    if fmt not in OUTPUT_FORMATS:
-        raise ClassificationError(f"지원하지 않는 출력 포맷입니다: {fmt!r} (지원: {', '.join(OUTPUT_FORMATS)})")
-    if fmt == "json":
+    resolved_format = output_format if fmt is None else fmt
+    if resolved_format not in OUTPUT_FORMATS:
+        raise ClassificationError(
+            f"지원하지 않는 출력 포맷입니다: {resolved_format!r} (지원: {', '.join(OUTPUT_FORMATS)})"
+        )
+    if resolved_format == "json":
         return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
-    if fmt == "lines":
+    if resolved_format == "lines":
         return _format_as_lines(value)
     if isinstance(value, str):
         return f"{value}\n"
     return yaml.safe_dump(value, allow_unicode=True, sort_keys=False)
 
 
-def _load_and_prepare_mutation(  # ---- 7
+def _load_and_prepare_mutation(  # ---- 4
     path: PathLike,
     profile: str,
     field: str,
@@ -373,10 +259,15 @@ def _load_and_prepare_mutation(  # ---- 7
         raise ClassificationError(
             f"{norm_profile}.{norm_field}: {list_only_action}는 목록 필드({', '.join(LIST_FIELDS)})에만 사용할 수 있습니다."
         )
-    normalized_items = [validate_nonempty_str(v, f"{norm_profile}.{norm_field}") for v in items]
+    normalized_items = [validate_nonempty_str(item_val, f"{norm_profile}.{norm_field}") for item_val in items]
     if not normalized_items:
         raise ClassificationError(f"{norm_profile}.{norm_field}: {empty_message}")
     return data, norm_profile, norm_field, normalized_items
+
+
+def _layout_lock_path(path: PathLike) -> Path:
+    target = Path(path)
+    return target.parent / f".{target.name}.lock"
 
 
 def set_layout_field(
@@ -385,27 +276,27 @@ def set_layout_field(
     field: str,
     values: Iterable[str],
 ) -> dict[str, Any]:
-    """특정 프로필의 스칼라 또는 목록 필드를 새 값으로 교체하고 원자적으로 저장한다."""
-    data, norm_profile, norm_field, value_list = _load_and_prepare_mutation(
-        path,
-        profile,
-        field,
-        values,
-        empty_message="설정할 값을 1개 이상 지정해야 합니다.",
-    )
-    if norm_field in SCALAR_FIELDS:
-        if len(value_list) != 1:
-            raise ClassificationError(
-                f"{norm_profile}.{norm_field}: 단일 문자열 필드는 값을 1개만 지정해야 합니다."
-            )
-        data["profiles"][norm_profile][norm_field] = value_list[0]
-    elif norm_field in LIST_FIELDS:
-        data["profiles"][norm_profile][norm_field] = value_list
-    else:
-        raise ClassificationError(f"허용하지 않는 레이아웃 필드입니다: {norm_field!r}")
-
-    save_layout_profiles(data, path)
-    return data["profiles"][norm_profile]
+    """특정 프로필의 스칼라 또는 목록 필드를 배타 락 아래에서 새 값으로 교체하고 원자적으로 저장한다."""
+    with file_lock(_layout_lock_path(path)):
+        data, norm_profile, norm_field, value_list = _load_and_prepare_mutation(
+            path,
+            profile,
+            field,
+            values,
+            empty_message="설정할 값을 1개 이상 지정해야 합니다.",
+        )
+        if norm_field in SCALAR_FIELDS:
+            if len(value_list) != 1:
+                raise ClassificationError(
+                    f"{norm_profile}.{norm_field}: 단일 문자열 필드는 값을 1개만 지정해야 합니다."
+                )
+            data["profiles"][norm_profile][norm_field] = value_list[0]
+        elif norm_field in LIST_FIELDS:
+            data["profiles"][norm_profile][norm_field] = value_list
+        else:
+            raise ClassificationError(f"허용하지 않는 레이아웃 필드입니다: {norm_field!r}")
+        save_layout_profiles(data, path)
+        return data["profiles"][norm_profile]
 
 
 def add_layout_items(
@@ -414,22 +305,23 @@ def add_layout_items(
     field: str,
     items: Iterable[str],
 ) -> list[str]:
-    """특정 프로필의 목록 필드(directories, required_files, gitignore_entries)에 항목을 추가하고 원자적으로 저장한다."""
-    data, norm_profile, norm_field, normalized_items = _load_and_prepare_mutation(
-        path,
-        profile,
-        field,
-        items,
-        list_only_action="항목 추가(add)",
-        empty_message="추가할 항목을 1개 이상 지정해야 합니다.",
-    )
-    current: list[str] = list(data["profiles"][norm_profile][norm_field])
-    for item in normalized_items:
-        if item not in current:
-            current.append(item)
-    data["profiles"][norm_profile][norm_field] = current
-    save_layout_profiles(data, path)
-    return current
+    """특정 프로필의 목록 필드에 배타 락 아래에서 항목을 추가하고 원자적으로 저장한다."""
+    with file_lock(_layout_lock_path(path)):
+        data, norm_profile, norm_field, normalized_items = _load_and_prepare_mutation(
+            path,
+            profile,
+            field,
+            items,
+            list_only_action="항목 추가(add)",
+            empty_message="추가할 항목을 1개 이상 지정해야 합니다.",
+        )
+        current: list[str] = list(data["profiles"][norm_profile][norm_field])
+        for item in normalized_items:
+            if item not in current:
+                current.append(item)
+        data["profiles"][norm_profile][norm_field] = current
+        save_layout_profiles(data, path)
+        return current
 
 
 def remove_layout_items(
@@ -438,45 +330,36 @@ def remove_layout_items(
     field: str,
     items: Iterable[str],
 ) -> list[str]:
-    """특정 프로필의 목록 필드에서 항목을 제거하고 원자적으로 저장한다."""
-    data, norm_profile, norm_field, normalized_items = _load_and_prepare_mutation(
-        path,
-        profile,
-        field,
-        items,
-        list_only_action="항목 제거(remove)",
-        empty_message="제거할 항목을 1개 이상 지정해야 합니다.",
-    )
-    current: list[str] = list(data["profiles"][norm_profile][norm_field])
-    for item in normalized_items:
-        if item not in current:
-            raise ClassificationError(
-                f"프로필 {norm_profile!r}.{norm_field}에 존재하지 않는 항목입니다: {item!r}"
-            )
-    remove_set = set(normalized_items)
-    updated = [entry for entry in current if entry not in remove_set]
-    data["profiles"][norm_profile][norm_field] = updated
-    save_layout_profiles(data, path)
-    return updated
+    """특정 프로필의 목록 필드에서 배타 락 아래에서 항목을 제거하고 원자적으로 저장한다."""
+    with file_lock(_layout_lock_path(path)):
+        data, norm_profile, norm_field, normalized_items = _load_and_prepare_mutation(
+            path,
+            profile,
+            field,
+            items,
+            list_only_action="항목 제거(remove)",
+            empty_message="제거할 항목을 1개 이상 지정해야 합니다.",
+        )
+        current: list[str] = list(data["profiles"][norm_profile][norm_field])
+        for item in normalized_items:
+            if item not in current:
+                raise ClassificationError(
+                    f"프로필 {norm_profile!r}.{norm_field}에 존재하지 않는 항목입니다: {item!r}"
+                )
+        remove_set = set(normalized_items)
+        updated = [entry for entry in current if entry not in remove_set]
+        data["profiles"][norm_profile][norm_field] = updated
+        save_layout_profiles(data, path)
+        return updated
 
 
 # ======== 노트 ========
-# 1 YAML 중복 키 차단
-#   설명: PyYAML 기본 동작은 중복 키를 마지막 값으로 조용히 덮어쓴다. 설정 오타가 묻히지 않도록 construct_mapping에서 ClassificationError로 막는다.
-#   개념: SafeLoader 서브클래싱
-# 2 필수 최상위 디렉토리
-#   설명: 프로필별로 CLI가 반드시 생성해야 하는 최상위 디렉토리이며 YAML 편집으로 제거할 수 없다. handcrafted는 기준 모델 handcrafted-cpp이고 도서는 contents/<도서명>/에 둔다. 이 목록 밖의 디렉토리는 사용자가 `doctree layout add`로 명시적으로 추가하기 전까지 생성·삭제하지 않는다.
-#   관련: src/doctree/runtime_env/project_scaffolder.py
-# 3 엄격 YAML 읽기 진입점
-#   설명: 모든 설정 YAML(레이아웃, 분류 트리)이 이 함수를 지나 중복 키 검사를 받는다.
-#   관련: src/doctree/content_taxonomy/category_classifier.py
-# 4 경로 탈출 차단
-#   설명: 절대 경로, '..', 단독 '.', 빈 세그먼트, 역슬래시, 제어문자를 거부해 프로필 값이 프로젝트 루트 밖을 가리키지 못하게 한다.
-#   개념: path traversal
-# 5 프로필 문서 검증
-#   설명: 최상위 키, schema_version==1, 프로필 이름 식별자, 중복 프로필, 필수 디렉토리를 차례로 검증하고 NFC 정규화된 사전을 돌려준다. 저장 전에도 같은 검증을 다시 통과해야 한다.
-# 6 원자적 저장
-#   설명: 검증을 통과한 데이터만 atomic_write_text로 쓴다. 헤더 주석 한 줄을 붙여 safe_dump하므로 사용자가 YAML에 적은 주석은 저장 때 사라진다.
-#   관련: src/doctree/runtime_env/workspace_settings.py
-# 7 set/add/remove 공통 전처리
-#   설명: 수정 명령 세 개가 같은 검증을 공유한다. 등록되지 않은 프로필, 목록 전용 액션에 스칼라 필드, 빈 입력을 여기서 모두 막는다.
+# 1 필수 최상위 디렉토리
+#   설명: 프로필별로 반드시 유지해야 하는 최상위 디렉터리 집합이다.
+# 2 프로필 문서 검증
+#   설명: schema_version==1, 식별자 정규식, 중복 프로필, 필수 디렉터리를 검증하고 NFC 정규화된 사전을 반환한다.
+# 3 원자적 저장
+#   설명: 검증을 통과한 데이터만 atomic_write_text로 기록한다.
+# 4 set/add/remove 공통 전처리
+#   설명: 배타 락(file_lock) 내부에서 호출되어 동시 수정 Lost Update를 방지한다.
+#   참고: 『데이터 중심 어플리케이션 설계』 Ch.7

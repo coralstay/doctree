@@ -5,8 +5,12 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-22'
-# updated_date: '2026-11-22'
+# updated_date: '2026-12-12'
 # ---
+# [왜] 2단 VLM 파이프라인의 Stage 1-B 지각·Stage 2 구조화·시각 모호성 트리거·어휘 보존율·1회 역추적 계약을 검증한다.
+# [동작] 페이크 VlmClient 주입으로 정상·재교정·역추적·일괄 도서 실행 및 CLI vlm 명령을 단언한다.
+# [확인] pytest tests/pipeline/test_two_stage_vlm.py 통과.
+# [한계] 실제 외부 Gemini API 호출은 모킹·페이크 클라이언트로 대체한다.
 """`two_stage_vlm.py` 100% 분기 커버리지 단위·통합 테스트."""
 from __future__ import annotations
 
@@ -74,7 +78,7 @@ def test_gemini_vlm_client_guards_and_calls(tmp_path: Path, monkeypatch: pytest.
 
     monkeypatch.setenv("GEMINI_API_KEY", "fake-key")
     with (
-        patch("doctree.pipeline.two_stage_vlm.importlib.import_module", side_effect=ImportError("missing")),
+        patch("doctree.pipeline.vlm_client.importlib.import_module", side_effect=ImportError("missing")),
         pytest.raises(SnapshotStorageError, match="google-genai"),
     ):
         client.call_prompt("hi")
@@ -137,6 +141,9 @@ def test_sanitize_triggers_lexical_diff_and_markdown_reverse() -> None:
     arrow_only = detect_visual_consult_triggers("\n\nX -> Y\nY -> Z\n\n", book="B", page=1)
     assert "화살표" in arrow_only[0].why["ambiguity_detail"]
 
+
+def test_lexical_preservation_and_markdown_reverse_from_two_stage() -> None:
+    """two_stage_vlm 경유 어휘 보존율 및 마크다운 역변환 통합 동작을 검증한다."""
     assert verify_lexical_preservation("", "no source tokens").passed is True
     lex_ok = verify_lexical_preservation("파라미터\n를 100 적용", "파라미터를 100 적용")
     assert lex_ok.passed is True
@@ -147,31 +154,16 @@ def test_sanitize_triggers_lexical_diff_and_markdown_reverse() -> None:
     md_source = (
         "# Chap 1\n\n"
         "> 인용 10<sup>2</sup> <br/> 줄\n\n"
-        "```python\n"
-        "# [Python 변환 코드]\n"
-        "x = 999\n"
-        "```\n\n"
-        "```python\n"
-        "a = 1 ** 2\nKYOBO\n"
-        "```\n\n"
+        "```python\n# [Python 변환 코드]\nx = 999\n```\n\n"
+        "```python\na = 1 ** 2\nKYOBO\n```\n\n"
         "| A | B |\n| --- | --- |\n| `c` | **2** |\n\n"
-        "$$x+1$$\n\n"
-        "---\n\n"
-        "```figure\n"
-        "type: chart\n"
-        "caption: [Fig 1]\n\n"
-        "x_axis: X축\n"
-        "data: -\n"
-        "추가 설명줄\n"
-        "description: skip\n"
-        "```\n"
+        "$$x+1$$\n\n---\n\n"
+        "```figure\ntype: chart\ncaption: [Fig 1]\n\nx_axis: X축\ndata: -\n추가 설명줄\ndescription: skip\n```\n"
     )
     reversed_txt = markdown_to_plain_vlm_text(md_source)
     assert "x = 999" not in reversed_txt
-    assert "[그림] Fig 1" in reversed_txt
-    assert "c\t2" in reversed_txt
-    assert "a = 1 ** 2" in reversed_txt
-    assert "KYOBO" not in reversed_txt
+    assert "[그림] Fig 1" in reversed_txt and "c\t2" in reversed_txt
+    assert "a = 1 ** 2" in reversed_txt and "KYOBO" not in reversed_txt
 
 
 def test_escalation_classifier_and_two_stage_page_flows(tmp_path: Path) -> None:
@@ -232,7 +224,12 @@ def test_escalation_classifier_and_two_stage_page_flows(tmp_path: Path) -> None:
     assert res_retry.visual_consulted is True
     assert res_retry.stage2_self_corrected is True
 
-    # 4) 역추적 분류기 세부 분기(통과 시 None, 한글 산문 코드 제외, 수식 미일치 None)
+
+def test_escalation_classifier_branches_and_stage2_retry_rejection(tmp_path: Path) -> None:
+    """역추적 분류기 세부 분기(통과·한글 주석 코드·한글 산문 제외·수식 미일치) 및 Stage 2 재시도 거부를 검증한다."""
+    png = tmp_path / "page_0001.png"
+    png.write_bytes(b"png")
+
     passed_v = AutoPageVerdict("e", True, 1, 1, 1.0, {"R6_code_syntax": True, "R8_formula_integrity": True}, {}, [])
     assert classify_stage2_failure_for_escalation("a", "b", passed_v, book="B", page=1) is None
 
@@ -242,12 +239,18 @@ def test_escalation_classifier_and_two_stage_page_flows(tmp_path: Path) -> None:
     prose_md = "```python\n한글이 섞인 출력 오류\n```\n"
     assert classify_stage2_failure_for_escalation("한글이 섞인 출력 오류", prose_md, r6_v, book="B", page=1) is None
     assert classify_stage2_failure_for_escalation("different text", "```python\ndef ghost_unmatched(:\n```\n", r6_v, book="B", page=1) is None
+    # 한글 주석/문자열 줄(# 한글 주석)은 산문 제외 대상이 아니므로 정상 역추적된다(:436 커버)
+    commented_md = "```python\n# 한글 주석입니다\ndef broken_with_comment(:\n```\n"
+    esc_commented = classify_stage2_failure_for_escalation(
+        "# 한글 주석입니다\ndef broken_with_comment(:\n", commented_md, r6_v, book="B", page=1
+    )
+    assert esc_commented is not None and esc_commented.where["page"] == 1
 
     r8_v = AutoPageVerdict("e", False, 0, 1, 0.0, {"R8_formula_integrity": False}, {}, [])
     assert classify_stage2_failure_for_escalation("plain text", "no match $$\\frac{a}$$", r8_v, book="B", page=1) is None
     assert classify_stage2_failure_for_escalation("no formula block", "only prose", r8_v, book="B", page=1) is None
 
-    # 5) Stage 1 자기교정 성공 + esc is None + Stage 2 재시도 거부 분기
+    # Stage 1 자기교정 성공 + esc is None + Stage 2 재시도 거부 분기
     res_s1_fix = run_two_stage_page(
         _ScriptedVlmClient(["KYOBO", "충분한 길이 alpha beta 100", "충분한 길이 alpha 100 ghostBad", "!"]),
         png,
@@ -269,6 +272,16 @@ def test_run_two_stage_book_batch_execution(tmp_path: Path) -> None:
 
     with pytest.raises(ClassificationError, match="OCR 결과 디렉터리"):
         run_two_stage_book(proj, "BookB")
+
+    # [Round 5 보안 회귀] 경로 탈출 book_query 및 심링크 .ocr 디렉터리 차단
+    with pytest.raises(ClassificationError):
+        run_two_stage_book(proj, "../../outside_victim")
+    outside_ocr = tmp_path / "outside_ocr"
+    outside_ocr.mkdir()
+    (book_dir / ".ocr").symlink_to(outside_ocr)
+    with pytest.raises(ClassificationError, match="허용 루트를 벗어납니다"):
+        run_two_stage_book(proj, "BookB")
+    (book_dir / ".ocr").unlink()
 
     ocr_dir.mkdir(parents=True)
     (ocr_dir / "page_custom.png").write_bytes(b"ignored")

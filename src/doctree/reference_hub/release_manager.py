@@ -1,51 +1,74 @@
 # ---
 # title: release_manager
-# description: GitHub Releases/Tags·kernel.org 최신 릴리즈 조회 및 SHA-256 검증 원자적 소스 미러 동기화
+# description: GitHub Releases/Tags·kernel.org 최신 릴리즈 조회, 동기화 조율 및 레지스트리 버전 갱신기
 # authors: [coralstay]
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-10'
-# updated_date: '2026-12-11'
+# updated_date: '2026-12-12'
 # ---
-# [왜] 로컬 .opensource/<slug>/current 소스코드가 과거 스냅샷에 고착되지 않도록 최신 안정 릴리즈를 조회하고
-#   경로 이탈(Path Traversal)을 차단한 상태에서 안전하게 전개·심볼릭 링크 교체하기 위해 만든다.
-# [동작] release_strategy(github_release, github_tag, kernel_org, git_branch, manual_url)에 따라
-#   최신 릴리즈 태그와 tarball URL을 조회하고, --apply 시 이미 최신 설치된 항목은 UNCHANGED로 건너뛰며 신규 버전만 전개·교체한다.
-# [확인] tests/reference_hub/test_release_manager.py, 100% 분기 커버리지 통과.
+# [왜] 23개 import의 4책임 거대 모듈을 https_transport·archive_installer·registry_models로 변경 축별 분해해
+#   FF-06 상한(<=15)을 준수하고, 슬러그·경로 격리와 버전명 정제의 중복·예외 불일치를 단일 원천으로 통합한다.
+#   참고: 『클린 소프트웨어』 SRP·SDP·CCP, 『리팩터링 2판』 Divergent Change·Extract Module,
+#   『Building Evolutionary Architectures 2판』 Ch.2(Fitness Functions · arch-fitness.py FF-06),
+#   『Fundamentals of Software Architecture』 Ch.3(Ce/Ca/I),
+#   ISO/IEC 25010:2023 Maintainability (https://www.iso.org/standard/78176.html),
+#   CWE-22 (https://cwe.mitre.org/data/definitions/22.html),
+#   CWE-59 (https://cwe.mitre.org/data/definitions/59.html),
+#   CWE-918 (https://cwe.mitre.org/data/definitions/918.html),
+#   RFC 3986 §3.2.2/§3.3/§5.2.4 (https://datatracker.ietf.org/doc/html/rfc3986),
+#   OWASP ASVS v5.0 V5.2.5/V5.3.2 (https://github.com/OWASP/ASVS),
+#   『굳코드 배드코드』 Ch.2(방어적 계약 검증).
+# [동작] 입력: SourceEntry·저장소 루트·선택적 fetcher/downloader → 처리: 업스트림 릴리즈 전략 해석,
+#   registry_models 경로 격리·정제 버전 비교, archive_installer 원자 설치, 배타 락 YAML 갱신 → 출력: ReleaseCheckResult·SyncResult.
+# [확인] pytest tests/reference_hub/test_release_manager.py (릴리즈 전략·멱등성·경로 격리·상태머신·동시성).
 # [한계] 인증 토큰(GITHUB_TOKEN/GH_TOKEN) 없이 GitHub API를 대량 호출하면 시간당 60회 레이트 제한에 걸릴 수 있다.
+"""업스트림 릴리즈 조회·동기화 조율 및 레지스트리 버전 원자적 갱신."""
 from __future__ import annotations
 
-import itertools
-import json
-import os
 import re
-import shutil
-import tarfile
-import tempfile
-import urllib.error
-import urllib.request
+import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import yaml
 
-from doctree.reference_hub.registry_models import SourceEntry, inspect_installed_version
-from doctree.runtime_env.workspace_settings import atomic_write_text, compute_sha256
+from doctree.reference_hub.archive_installer import install_tarball_release
+from doctree.reference_hub.https_transport import (
+    HTTP_FETCH_ERRORS,
+    download_https_file,
+    fetch_json_url,
+    validate_https_url,
+)
+from doctree.reference_hub.registry_models import (
+    SourceEntry,
+    inspect_installed_version,
+    resolve_confined_package_dir,
+    safe_version_dirname,
+)
+from doctree.runtime_env.atomic_io import atomic_write_text, file_lock
+from doctree.runtime_env.yaml_schema import read_strict_yaml
 
 __all__ = [
     "ReleaseCheckResult",
     "SyncResult",
     "check_source_release",
     "fetch_json_url",
+    "safe_version_dirname",
     "sync_source_release",
     "update_registry_versions",
 ]
 
-_GITHUB_API = "https://api.github.com"
-_KERNEL_RELEASES_URL = "https://www.kernel.org/releases.json"
-_PRERELEASE_RE = re.compile(r"(?:^|[-._])(?:rc\d*|alpha\d*|beta\d*|cr\d*|dev\d*|a\d+|b\d+)(?:$|[-._])|\d[ab]\d+", re.IGNORECASE)
+_GITHUB_API: Final[str] = "https://api.github.com"
+_KERNEL_RELEASES_URL: Final[str] = "https://www.kernel.org/releases.json"
+_KERNEL_ORG_ALLOWED_HOSTS: Final[frozenset[str]] = frozenset({"cdn.kernel.org", "www.kernel.org"})
+_VALID_UPSTREAM_REPO_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\Z")
+_PRERELEASE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:^|[-._])(?:rc\d*|alpha\d*|beta\d*|cr\d*|dev\d*|a\d+|b\d+)(?:$|[-._])|\d[ab]\d+",
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,36 +97,55 @@ class SyncResult:
     detail: str = ""
 
 
-def fetch_json_url(url: str, *, timeout: int = 15) -> Any:
-    """표준 urllib로 JSON 응답을 조회한다 (GITHUB_TOKEN/GH_TOKEN이 있으면 Bearer 헤더 부착)."""
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "doctree-oss/1.0",
-    }
-    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-    if token and url.startswith(_GITHUB_API):
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+def _validate_github_repo(repo: str) -> str:
+    if not _VALID_UPSTREAM_REPO_RE.fullmatch(repo) or any(part in (".", "..") for part in repo.split("/")):
+        raise ValueError(f"안전하지 않은 GitHub 저장소 식별자입니다: {repo!r}")
+    return repo
 
 
-def _download_url(url: str, dest: Path, *, timeout: int = 60) -> None:
-    headers = {"User-Agent": "doctree-oss/1.0"}
-    req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as out:
-        shutil.copyfileobj(resp, out)
+_DISALLOWED_TAG_CHARS: Final[frozenset[str]] = frozenset("?#\\%;")
+
+
+def _has_unsafe_tag_chars(tag: str) -> bool:
+    return (
+        not tag
+        or not tag.isprintable()
+        or ".." in tag
+        or tag.startswith("/")
+        or tag.endswith("/")
+        or any(ch.isspace() or ch in _DISALLOWED_TAG_CHARS for ch in tag)
+    )
+
+
+def _validate_and_quote_tag(tag: str) -> str:
+    if _has_unsafe_tag_chars(tag):
+        raise ValueError(f"안전하지 않은 원격 릴리즈 태그명입니다: {tag!r}")
+    segments = tag.split("/")
+    if any(not seg or seg in (".", "..") for seg in segments):
+        raise ValueError(f"안전하지 않은 원격 릴리즈 태그명입니다: {tag!r}")
+    return "/".join(urllib.parse.quote(seg, safe="") for seg in segments)
+
+
+def _validate_github_html_url(raw_url: str | None, repo: str) -> str:
+    if not raw_url:
+        return f"https://github.com/{repo}/releases"
+    parsed = validate_https_url(raw_url)
+    if parsed.hostname != "github.com" or parsed.port not in (None, 443):
+        raise ValueError(f"허용되지 않은 GitHub 릴리즈 URL입니다: {raw_url!r}")
+    return raw_url
 
 
 def _fetch_github_release(
     repo: str,
     fetcher: Callable[[str], Any],
 ) -> tuple[str | None, str, str | None]:
-    payload = fetcher(f"{_GITHUB_API}/repos/{repo}/releases/latest")
+    safe_repo = _validate_github_repo(repo)
+    payload = fetcher(f"{_GITHUB_API}/repos/{safe_repo}/releases/latest")
     tag = str(payload.get("tag_name") or "") or None
-    html_url = str(payload.get("html_url") or f"https://github.com/{repo}/releases")
-    tar_url = f"https://github.com/{repo}/archive/refs/tags/{tag}.tar.gz" if tag else None
-    return tag, html_url, tar_url
+    quoted_tag = _validate_and_quote_tag(tag) if tag else None
+    html_url = _validate_github_html_url(str(payload.get("html_url") or "") or None, safe_repo)
+    tarball_url = f"https://github.com/{safe_repo}/archive/refs/tags/{quoted_tag}.tar.gz" if quoted_tag else None
+    return tag, html_url, tarball_url
 
 
 def _fetch_github_tag(
@@ -111,44 +153,55 @@ def _fetch_github_tag(
     tag_prefix: str | None,
     fetcher: Callable[[str], Any],
 ) -> tuple[str | None, str, str | None]:
-    tags = fetcher(f"{_GITHUB_API}/repos/{repo}/tags?per_page=30")
+    safe_repo = _validate_github_repo(repo)
+    tags = fetcher(f"{_GITHUB_API}/repos/{safe_repo}/tags?per_page=30")
     prefix = tag_prefix or ""
-    matched = [str(t["name"]) for t in tags if str(t.get("name", "")).startswith(prefix)]
+    matched = [str(tag_item["name"]) for tag_item in tags if str(tag_item.get("name", "")).startswith(prefix)]
     stable = [name for name in matched if not _PRERELEASE_RE.search(name)]
     chosen = stable[0] if stable else (matched[0] if matched else None)
-    html_url = f"https://github.com/{repo}/releases/tag/{chosen}" if chosen else f"https://github.com/{repo}/tags"
-    tar_url = f"https://github.com/{repo}/archive/refs/tags/{chosen}.tar.gz" if chosen else None
-    return chosen, html_url, tar_url
+    quoted = _validate_and_quote_tag(chosen) if chosen else None
+    html_url = f"https://github.com/{safe_repo}/releases/tag/{quoted}" if quoted else f"https://github.com/{safe_repo}/tags"
+    tarball_url = f"https://github.com/{safe_repo}/archive/refs/tags/{quoted}.tar.gz" if quoted else None
+    return chosen, html_url, tarball_url
 
 
 def _fetch_kernel_stable(fetcher: Callable[[str], Any]) -> tuple[str | None, str, str | None]:
     payload = fetcher(_KERNEL_RELEASES_URL)
     stable = payload.get("latest_stable") or {}
-    ver = str(stable.get("version") or "")
-    if not ver:
+    version = str(stable.get("version") or "")
+    if not version:
         return None, "https://www.kernel.org/", None
-    tar_url = next(
-        (str(r.get("source")) for r in payload.get("releases", []) if r.get("version") == ver and r.get("source")),
+    _validate_and_quote_tag(version)
+    tarball_url = next(
+        (
+            str(release_item.get("source"))
+            for release_item in payload.get("releases", [])
+            if release_item.get("version") == version and release_item.get("source")
+        ),
         None,
     )
-    return f"v{ver}", "https://www.kernel.org/", tar_url
+    if tarball_url is not None:
+        parsed = validate_https_url(tarball_url)
+        if parsed.hostname not in _KERNEL_ORG_ALLOWED_HOSTS or parsed.port not in (None, 443):
+            raise ValueError(f"허용되지 않은 kernel.org 아카이브 호스트입니다: {tarball_url!r}")
+    return f"v{version}", "https://www.kernel.org/", tarball_url
 
 
-def _resolve_upstream_release(
+def _resolve_upstream_release(  # ---- 1
     source: SourceEntry,
     fetcher: Callable[[str], Any],
 ) -> tuple[str | None, str, str | None, str]:
-    strat = source.release_strategy
-    if strat == "github_release" and source.upstream_repo:
-        tag, url, tar = _fetch_github_release(source.upstream_repo, fetcher)
-        return tag, url, tar, ""
-    if strat == "github_tag" and source.upstream_repo:
-        tag, url, tar = _fetch_github_tag(source.upstream_repo, source.tag_prefix, fetcher)
-        return tag, url, tar, ""
-    if strat == "kernel_org":
-        tag, url, tar = _fetch_kernel_stable(fetcher)
-        return tag, url, tar, ""
-    return None, source.upstream_url, None, f"수동/브랜치 추적 전략 ({strat})"
+    release_strategy = source.release_strategy
+    if release_strategy == "github_release" and source.upstream_repo:
+        tag, release_url, tarball_url = _fetch_github_release(source.upstream_repo, fetcher)
+        return tag, release_url, tarball_url, ""
+    if release_strategy == "github_tag" and source.upstream_repo:
+        tag, release_url, tarball_url = _fetch_github_tag(source.upstream_repo, source.tag_prefix, fetcher)
+        return tag, release_url, tarball_url, ""
+    if release_strategy == "kernel_org":
+        tag, release_url, tarball_url = _fetch_kernel_stable(fetcher)
+        return tag, release_url, tarball_url, ""
+    return None, source.upstream_url, None, f"수동/브랜치 추적 전략 ({release_strategy})"
 
 
 def _classify_release_status(installed: str | None, latest: str | None) -> str:
@@ -156,7 +209,7 @@ def _classify_release_status(installed: str | None, latest: str | None) -> str:
         return "MANUAL"
     if installed is None:
         return "LINK_ONLY"
-    if installed == latest:
+    if installed in {latest, safe_version_dirname(latest)}:
         return "UP_TO_DATE"
     return "UPDATE_AVAILABLE"
 
@@ -179,10 +232,10 @@ def check_source_release(
             tarball_url=None,
             detail="로컬 도서 소스(book_local) — 업스트림 자동 갱신 제외",
         )
-    fetch_fn = fetcher or fetch_json_url
+    active_fetcher = fetcher or fetch_json_url
     try:
-        latest, rel_url, tar_url, detail = _resolve_upstream_release(source, fetch_fn)
-    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError) as exc:
+        latest, release_url, tarball_url, detail = _resolve_upstream_release(source, active_fetcher)
+    except (*HTTP_FETCH_ERRORS, OSError, ValueError, KeyError, TypeError) as exc:
         return ReleaseCheckResult(
             slug=source.slug,
             installed_version=installed,
@@ -197,94 +250,23 @@ def check_source_release(
         installed_version=installed,
         latest_version=latest,
         status=_classify_release_status(installed, latest),
-        release_url=rel_url,
-        tarball_url=tar_url,
+        release_url=release_url,
+        tarball_url=tarball_url,
         detail=detail,
     )
 
 
-def _validate_tar_member(member: tarfile.TarInfo, dest_dir: Path) -> None:
-    member_path = (dest_dir / member.name).resolve()
-    if not member_path.is_relative_to(dest_dir.resolve()):
-        raise ValueError(f"안전하지 않은 tar 경로 이탈 탐지: {member.name}")
-    if member.issym() or member.islnk():
-        link_target = (member_path.parent / member.linkname).resolve()
-        if not link_target.is_relative_to(dest_dir.resolve()):
-            raise ValueError(f"안전하지 않은 tar 심볼릭 링크 이탈 탐지: {member.name} -> {member.linkname}")
-
-
-def _safe_extract_tar(archive_path: Path, dest_dir: Path) -> int:
-    with tarfile.open(archive_path, "r:*") as tf:
-        members = tf.getmembers()
-        for member in members:
-            _validate_tar_member(member, dest_dir)
-        tf.extractall(dest_dir, members=members, filter="data")
-    return sum(1 for p in dest_dir.rglob("*") if p.is_file())
-
-
-def _swap_current_symlink(pkg_dir: Path, version_dir_name: str) -> None:
-    link = pkg_dir / "current"
-    tmp_link = pkg_dir / ".current.tmp"
-    if tmp_link.is_symlink() or tmp_link.exists():
-        tmp_link.unlink()
-    tmp_link.symlink_to(version_dir_name)
-    tmp_link.replace(link)
-
-
-def _safe_version_dirname(version: str) -> str:
-    return version.replace("/", "_").replace("..", "_")
-
-
-def _install_extracted_tree(extract_root: Path, version_dir: Path) -> None:
-    top_entries = [p for p in extract_root.iterdir() if not p.name.startswith(".")]
-    src_root = top_entries[0] if len(top_entries) == 1 and top_entries[0].is_dir() else extract_root
-    if version_dir.exists():
-        shutil.rmtree(version_dir)
-    shutil.move(str(src_root), str(version_dir))
-
-
-def _is_already_synced(pkg_dir: Path, ver_dir_name: str, release: ReleaseCheckResult) -> bool:
+def _is_already_synced(package_dir: Path, version_dir_name: str, release: ReleaseCheckResult) -> bool:
     if release.status != "UP_TO_DATE":
         return False
-    link = pkg_dir / "current"
-    return (
-        (pkg_dir / ver_dir_name).is_dir()
-        and link.is_symlink()
-        and link.readlink().name == ver_dir_name
-    )
+    target_dir = package_dir / version_dir_name
+    link = package_dir / "current"
+    if not (target_dir.is_dir() and not target_dir.is_symlink() and link.is_symlink()):
+        return False
+    return link.readlink() == Path(version_dir_name) and link.resolve() == target_dir.resolve()
 
 
-def _apply_tarball_sync(
-    source: SourceEntry,
-    pkg_dir: Path,
-    ver_dir_name: str,
-    release: ReleaseCheckResult,
-    downloader: Callable[[str, Path], None],
-) -> SyncResult:
-    version_dir = pkg_dir / ver_dir_name
-    pkg_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=f"doctree-oss-{source.slug}-") as tmp:
-        tmp_path = Path(tmp)
-        archive_file = tmp_path / "release.tar.gz"
-        extract_root = tmp_path / "extract"
-        extract_root.mkdir()
-        downloader(str(release.tarball_url), archive_file)
-        sha256 = compute_sha256(archive_file)
-        file_count = _safe_extract_tar(archive_file, extract_root)
-        _install_extracted_tree(extract_root, version_dir)
-    _swap_current_symlink(pkg_dir, ver_dir_name)
-    return SyncResult(
-        slug=source.slug,
-        version=release.latest_version,
-        action="SYNCED",
-        target_path=str(version_dir),
-        sha256=sha256,
-        extracted_files=file_count,
-        detail=f"current -> {ver_dir_name}",
-    )
-
-
-def sync_source_release(
+def sync_source_release(  # ---- 2
     source: SourceEntry,
     store_root: Path,
     release: ReleaseCheckResult,
@@ -292,13 +274,14 @@ def sync_source_release(
     apply: bool = False,
     downloader: Callable[[str, Path], None] | None = None,
 ) -> SyncResult:
-    """업스트림 최신 릴리즈 tarball을 검증·전개하고 current 심볼릭 링크를 교체한다."""
+    """업스트림 최신 릴리즈 tarball을 검증·전개하고 current 심볼릭 링크를 원자적으로 교체한다."""
+    package_dir = resolve_confined_package_dir(store_root, source.slug)
     if source.ingestion_track == "book_local":
         return SyncResult(
             slug=source.slug,
             version=release.installed_version,
             action="SKIPPED",
-            target_path=str(store_root / source.slug / "current"),
+            target_path=str(package_dir / "current"),
             detail="로컬 도서 소스(book_local)는 외부 참조 인제스천 동기화 대상이 아닙니다",
         )
     if not release.latest_version or not release.tarball_url:
@@ -306,19 +289,18 @@ def sync_source_release(
             slug=source.slug,
             version=release.latest_version,
             action="SKIPPED",
-            target_path=str(store_root / source.slug / "current"),
+            target_path=str(package_dir / "current"),
             detail=release.detail or "자동 다운로드 대상 tarball URL 없음",
         )
-    ver_dir_name = _safe_version_dirname(release.latest_version)
-    pkg_dir = store_root / source.slug
-    version_dir = pkg_dir / ver_dir_name
-    if _is_already_synced(pkg_dir, ver_dir_name, release):
+    version_dir_name = safe_version_dirname(release.latest_version)
+    version_dir = package_dir / version_dir_name
+    if _is_already_synced(package_dir, version_dir_name, release):
         return SyncResult(
             slug=source.slug,
             version=release.latest_version,
             action="UNCHANGED",
             target_path=str(version_dir),
-            detail=f"이미 최신 버전 설치됨 ({ver_dir_name})",
+            detail=f"이미 최신 버전 설치됨 ({version_dir_name})",
         )
     if not apply:
         return SyncResult(
@@ -328,13 +310,38 @@ def sync_source_release(
             target_path=str(version_dir),
             detail=f"{release.installed_version or '미설치'} -> {release.latest_version}",
         )
-    return _apply_tarball_sync(source, pkg_dir, ver_dir_name, release, downloader or _download_url)
+    validate_https_url(release.tarball_url)
+    installed = install_tarball_release(
+        source.slug,
+        package_dir,
+        version_dir_name,
+        release.tarball_url,
+        downloader or download_https_file,
+    )
+    return SyncResult(
+        slug=source.slug,
+        version=release.latest_version,
+        action="SYNCED",
+        target_path=str(installed.version_dir),
+        sha256=installed.sha256,
+        extracted_files=installed.extracted_files,
+        detail=f"current -> {version_dir_name}",
+    )
+
+
+def _leading_comment_lines(raw_text: str) -> list[str]:
+    comments: list[str] = []
+    for line in raw_text.splitlines():
+        if not line.startswith("#"):
+            break
+        comments.append(line)
+    return comments
 
 
 def _apply_entry_update(
     entry: dict[str, Any],
     result: ReleaseCheckResult | None,
-    synced_ver: str | None,
+    synced_version: str | None,
     checked_at: str,
 ) -> bool:
     mutated = False
@@ -345,32 +352,46 @@ def _apply_entry_update(
         entry["latest_version"] = result.latest_version
         entry["latest_checked_at"] = checked_at
         mutated = True
-    if synced_ver and entry.get("current_version") != synced_ver:
-        entry["current_version"] = synced_ver
+    if synced_version and entry.get("current_version") != synced_version:
+        entry["current_version"] = synced_version
         mutated = True
     return mutated
 
 
-def update_registry_versions(
+def update_registry_versions(  # ---- 3
     registry_path: Path,
     results: list[ReleaseCheckResult],
     *,
     checked_at: str,
     synced_versions: dict[str, str] | None = None,
 ) -> None:
-    """최신 릴리즈 점검·동기화 결과를 실제 변경이 있을 때만 registry.yaml에 원자적으로 반영한다."""
-    raw_text = registry_path.read_text(encoding="utf-8")
-    header_lines = list(itertools.takewhile(lambda line: line.startswith("#"), raw_text.splitlines()))
-    data = yaml.safe_load(raw_text)
-    result_map = {r.slug: r for r in results}
-    synced = synced_versions or {}
-    mutated = False
-    for entry in data.get("sources", []):
-        slug = str(entry["slug"])
-        if _apply_entry_update(entry, result_map.get(slug), synced.get(slug), checked_at):
-            mutated = True
-    if not mutated:
-        return
-    prefix = "\n".join(header_lines) + ("\n" if header_lines else "")
-    body = yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120)
-    atomic_write_text(registry_path, prefix + body)
+    """최신 릴리즈 점검·동기화 결과를 배타 락 아래에서 실제 변경이 있을 때만 registry.yaml에 원자적으로 반영한다."""
+    lock_file = registry_path.parent / f".{registry_path.name}.lock"
+    with file_lock(lock_file):
+        raw_text = registry_path.read_text(encoding="utf-8")
+        header_lines = _leading_comment_lines(raw_text)
+        data = read_strict_yaml(registry_path)
+        result_map = {result.slug: result for result in results}
+        synced = synced_versions or {}
+        mutated = False
+        for entry in data.get("sources", []):
+            slug = str(entry["slug"])
+            if _apply_entry_update(entry, result_map.get(slug), synced.get(slug), checked_at):
+                mutated = True
+        if not mutated:
+            return
+        prefix = "\n".join(header_lines) + ("\n" if header_lines else "")
+        body = yaml.safe_dump(data, allow_unicode=True, sort_keys=False, width=120)
+        atomic_write_text(registry_path, prefix + body)
+
+
+# ======== 노트 ========
+# 1 업스트림 릴리즈 전략 해석
+#   설명: github_release·github_tag(프리릴리즈 제외)·kernel_org 전략을 분기하며 전송 계층은 https_transport에 위임한다.
+#   관련: src/doctree/reference_hub/https_transport.py, 『클린 소프트웨어』 SRP
+# 2 단일 경로 격리·원자 설치 위임
+#   설명: registry_models.resolve_confined_package_dir로 NFC·경로 탈출을 검증하고 archive_installer에 전개·롤백을 위임한다.
+#   관련: src/doctree/reference_hub/registry_models.py, src/doctree/reference_hub/archive_installer.py, CWE-22 (https://cwe.mitre.org/data/definitions/22.html)
+# 3 배타 락 레지스트리 갱신
+#   설명: 동시 check/sync 실행 시 registry.yaml Read-Modify-Write Lost Update를 방지하고 변경 없을 때 디스크 쓰기를 생략한다.
+#   관련: src/doctree/runtime_env/atomic_io.py (file_lock), 『데이터 중심 어플리케이션 설계』 Ch.7

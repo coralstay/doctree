@@ -5,8 +5,13 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] 통합 경계 예외 계층, 10MiB+1 HTTP 응답 상한, URL 자격증명 차단 및 5대 외부 경계면 계약을 검증한다.
+#   참고: 『굳코드 배드코드』 Ch.4, RFC 9110(https://datatracker.ietf.org/doc/html/rfc9110), RFC 3629, CWE-918.
+# [동작] 경계 예외 포매팅, HTTP GET 장애 주입, KST 롤오버, NFD/NFC, 터미널 폭 및 Hypothesis PBT를 실행한다.
+# [확인] pytest tests/runtime_env/test_boundary_errors.py 통과.
+# [한계] 실제 외부 인터넷 엔드포인트 호출은 모킹 urlopen으로 대체한다.
 """전 경계면 통합 예외 계층(boundary_errors) 및 추가 5대 경계(⑤ 시간대 · ⑥ 유니코드 NFD/NFC · ⑦ 런타임/패키징 · ⑧ 실제 저장소 데이터 계약 · ⑨ 터미널 폭) 검증."""
 from __future__ import annotations
 
@@ -35,7 +40,6 @@ from doctree.content_taxonomy.duplicate_and_naming_linter import (
 from doctree.doctree_cli import command_dispatcher as cli
 from doctree.drive_sync.snapshot_diff_tracker import (
     KST,
-    SnapshotStorageError,
     diff_snapshots,
     load_latest_snapshot,
     save_snapshot,
@@ -53,9 +57,10 @@ from doctree.runtime_env.boundary_errors import (
     DriveListError,
     ExternalBoundary,
     SecurityAuditError,
+    SnapshotStorageError,
     coerce_boundary_error,
-    execute_json_http_get,
 )
+from doctree.runtime_env.http_client import execute_json_http_get
 from doctree.runtime_env.workspace_settings import BASE_DIR, WorkspaceSettings
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -154,68 +159,59 @@ def test_coerce_and_format_boundary_error_from_stdlib_exceptions():
 
 
 def test_execute_json_http_get_unified_web_boundary_handler():
-    """외부 웹 API GET 헬퍼가 정상 dict, 비-dict JSON 배열 오류, 404, 503, 소켓 예외를 일관되게 처리한다."""
+    """외부 웹 API GET 헬퍼가 정상 dict, 비-dict JSON 배열 오류, 중립 404, 503, 소켓 예외를 JsonHttpResponse로 처리한다."""
     # 1) 200 정상 JSON 객체
-    body, code, detail = execute_json_http_get(
+    res_ok = execute_json_http_get(
         "https://example.com/api",
         {"Accept": "application/json"},
         service_name="TestAPI",
         urlopen=lambda _req, timeout=10.0: _FakeHttpResp(b'{"ok": true}') if timeout else _FakeHttpResp(b"{}"),
     )
-    assert (body, code, detail) == ({"ok": True}, 200, "")
+    assert (res_ok.body, res_ok.status_code, res_ok.error_detail) == ({"ok": True}, 200, "")
 
     # 2) 200이지만 JSON 배열(비객체) 응답인 경우
-    body_arr, code_arr, detail_arr = execute_json_http_get(
+    res_arr = execute_json_http_get(
         "https://example.com/api",
         {},
         service_name="TestAPI",
         urlopen=lambda _req, timeout=10.0: _FakeHttpResp(b"[1, 2, 3]") if timeout else _FakeHttpResp(b"[]"),
     )
-    assert body_arr is None
-    assert code_arr is None
-    assert "TestAPI 응답 형식 오류: JSON 객체가 아닙니다." in detail_arr
+    assert res_arr.body is None
+    assert res_arr.status_code is None
+    assert "TestAPI 응답 형식 오류: JSON 객체가 아닙니다." in res_arr.error_detail
 
-    # 3) HTTP 404 미등록
+    # 3) HTTP 404 중립 응답
     def _raise_404(_req, timeout=10.0):
         assert timeout > 0
         raise urllib_error.HTTPError("https://example.com", 404, "Not Found", {}, None)
 
-    assert execute_json_http_get("https://example.com", {}, service_name="TestAPI", urlopen=_raise_404) == (
-        None,
-        404,
-        "TestAPI 미등록 해시",
-    )
+    res_404 = execute_json_http_get("https://example.com", {}, service_name="TestAPI", urlopen=_raise_404)
+    assert (res_404.body, res_404.status_code, res_404.error_detail) == (None, 404, "HTTP 404")
 
     # 4) HTTP 503 서버 오류
     def _raise_503(_req, timeout=10.0):
         assert timeout > 0
         raise urllib_error.HTTPError("https://example.com", 503, "Unavailable", {}, None)
 
-    assert execute_json_http_get("https://example.com", {}, service_name="TestAPI", urlopen=_raise_503) == (
-        None,
-        503,
-        "HTTP 503",
-    )
+    res_503 = execute_json_http_get("https://example.com", {}, service_name="TestAPI", urlopen=_raise_503)
+    assert (res_503.body, res_503.status_code, res_503.error_detail) == (None, 503, "HTTP 503")
 
     # 5) 네트워크 연결 거부 예외
     def _raise_net(_req, timeout=10.0):
         assert timeout > 0
         raise OSError("connection refused")
 
-    assert execute_json_http_get("https://example.com", {}, service_name="TestAPI", urlopen=_raise_net) == (
-        None,
-        None,
-        "connection refused",
-    )
+    res_net = execute_json_http_get("https://example.com", {}, service_name="TestAPI", urlopen=_raise_net)
+    assert (res_net.body, res_net.status_code, res_net.error_detail) == (None, None, "connection refused")
 
     # 6) 비-HTTP/HTTPS URL 스킴(file:// 등) 차단
-    body_scheme, code_scheme, detail_scheme = execute_json_http_get(
+    res_scheme = execute_json_http_get(
         "file:///etc/passwd",
         {},
         service_name="TestAPI",
     )
-    assert (body_scheme, code_scheme) == (None, None)
-    assert "지원하지 않는 URL 스킴입니다" in detail_scheme
+    assert (res_scheme.body, res_scheme.status_code) == (None, None)
+    assert "지원하지 않는 URL 스킴입니다" in res_scheme.error_detail
 
 
 def test_cli_commands_handle_corrupt_snapshot_and_audit_boundary_errors_cleanly(tmp_path):
@@ -238,7 +234,7 @@ def test_cli_commands_handle_corrupt_snapshot_and_audit_boundary_errors_cleanly(
 
     # 3) cmd_audit에서 손상된 최신 스냅샷 또는 존재하지 않는 --snapshot 지정 시 스택트레이스 없이 종료 코드 1 반환
     buf = io.StringIO()
-    with patch.object(cli, "console", Console(file=buf, force_terminal= False, color_system=None)):
+    with patch.object(cli, "error_console", Console(file=buf, force_terminal=False, color_system=None)):
         code_audit_corrupt = cli.main(["audit", "--snapshots-dir", str(snaps_dir)])
         code_audit_missing = cli.main(["audit", "--snapshot", str(tmp_path / "no_such.json")])
     assert code_audit_corrupt == 1
@@ -435,7 +431,7 @@ def test_process_terminal_signal_boundaries_and_packaging_hygiene():
     """[경계 ① OS 프로세스·터미널 시그널 및 배포 위생] Ctrl+C(KeyboardInterrupt -> 130), 파이프 조기 종료(BrokenPipeError -> 0), .gitignore·.env.example·AGENTS.md 정합성을 검증한다."""
     # 1) KeyboardInterrupt -> 종료 코드 130 및 깔끔한 중단 안내 메시지
     buf_kb = io.StringIO()
-    with patch.object(cli, "console", Console(file=buf_kb, force_terminal=False, color_system=None)), \
+    with patch.object(cli, "error_console", Console(file=buf_kb, force_terminal=False, color_system=None)), \
             patch("doctree.doctree_cli.command_dispatcher.cmd_status", side_effect=KeyboardInterrupt):
         assert cli.main(["status"]) == 130
     assert "사용자에 의해 작업이 중단되었습니다 (Ctrl+C)." in buf_kb.getvalue()
@@ -500,9 +496,31 @@ def test_property_fuzz_boundary_error_formatting_and_http_get_coercion(
     assert coerced.boundary == err.boundary
     assert coerced.preserve_snapshot is preserve
 
-    body, code, detail = execute_json_http_get(
+    http_res = execute_json_http_get(
         "https://example.com",
         headers={},
         urlopen=MagicMock(side_effect=ValueError(msg)),
     )
-    assert body is None and code is None and isinstance(detail, str)
+    assert http_res.body is None and http_res.status_code is None and isinstance(http_res.error_detail, str)
+
+
+def test_fault_injection_http_get_oversized_response_and_credential_url() -> None:
+    """[Fault Injection] 10MiB+1 초과 HTTP 응답 무음 절단 방지 및 URL 자격증명 포함 요청 차단을 검증한다."""
+    oversized_body = b'{"x":"' + (b"a" * (10 * 1024 * 1024 + 8)) + b'"}'
+    res_big = execute_json_http_get(
+        "https://example.com/big",
+        headers={},
+        service_name="TestAPI",
+        urlopen=lambda _req, timeout=10.0: _FakeHttpResp(oversized_body) if timeout else _FakeHttpResp(b"{}"),
+    )
+    assert res_big.body is None and res_big.status_code is None
+    assert "상한" in res_big.error_detail or "초과" in res_big.error_detail
+
+    res_cred = execute_json_http_get(
+        "https://user:secret@example.com/api",
+        headers={},
+        service_name="TestAPI",
+    )
+    assert res_cred.body is None and res_cred.status_code is None
+    assert "자격 증명" in res_cred.error_detail
+

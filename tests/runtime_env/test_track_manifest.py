@@ -5,8 +5,14 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-21'
-# updated_date: '2026-11-21'
+# updated_date: '2026-12-12'
 # ---
+# [왜] .doctree-track.yaml 스키마 검증·언어별 기본 실행기 매핑·CWE-22 경로 이탈 차단·누락/오류 분기 계약을 회귀 검증한다.
+#   참고: MITRE CWE-22 (https://cwe.mitre.org/data/definitions/22.html), ISO/IEC/IEEE 29119-4 Clause 5.2.3,
+#   Papadakis et al. (2019, arXiv:1808.05969), 『유닛 테스팅 단위 테스트』 Ch.4-5.
+# [동작] 임시 디렉터리에 유효·오류·경로이탈 매니페스트를 작성하고 load_track_manifest 반환값과 예외를 단언한다.
+# [확인] pytest tests/runtime_env/test_track_manifest.py --cov=doctree.runtime_env.track_manifest --cov-branch 100% 통과.
+# [한계] 실제 외부 트랙 저장소의 파일은 읽지 않고 격리된 tmp_path만 사용한다.
 """`track_manifest.py`의 `.doctree-track.yaml` 파싱·검증·오류 분기 테스트."""
 from __future__ import annotations
 
@@ -101,3 +107,34 @@ def test_load_track_manifest_rejects_invalid_bool_and_runner(tmp_path: Path) -> 
     )
     with pytest.raises(ClassificationError):
         load_track_manifest(bad_runner_dir)
+
+
+@pytest.mark.parametrize(
+    "bad_entrypoint",
+    [
+        "../escape",
+        "scripts/../../escape",
+        ".git/hooks/post-checkout",
+        "scripts\\hc",
+        "scripts/hc\x00evil",
+        "scripts/hc\nwhoami",
+        ".",
+        "..",
+    ],
+)
+def test_load_track_manifest_rejects_cli_entrypoint_path_traversal(
+    tmp_path: Path,
+    bad_entrypoint: str,
+) -> None:
+    """[CWE-22 회귀] cli_entrypoint의 상위 탈출('..'), .git 접근, 역슬래시, NUL/제어문자를 즉시 거부한다."""
+    import json
+
+    proj_dir = tmp_path / "traversal"
+    proj_dir.mkdir()
+    yaml_value = json.dumps(bad_entrypoint)
+    (proj_dir / TRACK_MANIFEST_FILENAME).write_text(
+        f"schema_version: 1\ntrack: python\ntarget_lang: python\ncli_entrypoint: {yaml_value}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ClassificationError):
+        load_track_manifest(proj_dir)

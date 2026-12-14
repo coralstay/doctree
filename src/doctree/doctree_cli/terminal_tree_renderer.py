@@ -5,26 +5,65 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] NO_COLOR=1·TERM=dumb 환경에서는 실제 PTY에서도 ANSI 이스케이프를 0바이트로 차단하고,
+#   오류 출력을 stderr 전용 콘솔로 분리하며 사용자 문자열의 Rich 마크업 인젝션을 이스케이프한다.
+#   참고: 『읽기 쉬운 코드』 명확한 입출력 분리, 『굳코드 배드코드』 Ch.2(출력 인젝션 방어),
+#   NO_COLOR 표준 (https://no-color.org/), CLIG.dev (https://clig.dev/#output),
+#   CWE-150 (https://cwe.mitre.org/data/definitions/150.html), OWASP ASVS v5.0 V1.2 (https://github.com/OWASP/ASVS).
+# [동작] 입력: 환경변수·ClassificationResult·LocalPdfAudit·계정 정보 → 처리: NO_COLOR/TERM=dumb 감지
+#   Console 생성, 제어문자 제거·마크업 이스케이프 후 트리/테이블 포맷 → 출력: 표준출력/표준오류 렌더링.
+# [확인] pytest tests/doctree_cli/test_terminal_tree_renderer.py 및 NO_COLOR=1 PTY ANSI 0건 검증.
+# [한계] 터미널 폭 자동 감지 비활성화 시 Rich 기본 폭(80컬럼)을 사용한다.
 """터미널 분류 트리 포맷터 및 구글 드라이브 스토리지 Rich 대시보드 렌더러."""
 from __future__ import annotations
 
+import os
+import re
+from collections.abc import Mapping
+from typing import Any, Final
+
 from rich.console import Console
+from rich.markup import escape as escape_rich_markup
 from rich.table import Table
 
 from doctree.content_taxonomy.category_classifier import ClassificationResult, ClassifiedContent
-from doctree.pdf_threat_audit.pdf_byte_inspector import LocalPdfAudit
+from doctree.pdf_threat_audit.pdf_audit_models import LocalPdfAudit
 from doctree.runtime_env.workspace_settings import format_record_path, normalize_nfc
 
 __all__ = [
+    "build_console",
     "console",
+    "error_console",
     "format_classification_summary",
     "format_local_audit_reasons",
     "print_account_dashboard",
+    "should_disable_color",
 ]
 
-console = Console()  # ---- 1
+
+def should_disable_color(env: Mapping[str, str] | None = None) -> bool:  # ---- 1
+    """NO_COLOR(비어 있지 않은 값) 또는 TERM=dumb 환경이면 True를 반환한다."""
+    source = os.environ if env is None else env
+    return bool(source.get("NO_COLOR")) or source.get("TERM") == "dumb"
+
+
+def build_console(*, stderr: bool = False, env: Mapping[str, str] | None = None) -> Console:
+    """환경변수(NO_COLOR/TERM=dumb)를 반영해 PTY에서도 ANSI 누출이 없는 Rich Console을 생성한다."""
+    if should_disable_color(env):
+        return Console(
+            stderr=stderr,
+            no_color=True,
+            color_system=None,
+            highlight=False,
+            force_terminal=False,
+        )
+    return Console(stderr=stderr)
+
+
+console = build_console(stderr=False)  # ---- 2
+error_console = build_console(stderr=True)
 
 
 def format_local_audit_reasons(audit: LocalPdfAudit) -> list[str]:
@@ -36,15 +75,24 @@ def format_local_audit_reasons(audit: LocalPdfAudit) -> list[str]:
         reasons.append("PDF 종료(%%EOF) 누락/손상")
     if audit.dangerous_tags:
         reasons.append("위험 태그: " + ", ".join(audit.dangerous_tags))
-    vt = audit.vt_verdict
-    if vt and (vt.status in ("malicious", "suspicious") or vt.malicious > 0 or vt.suspicious > 0):
-        count = vt.malicious if vt.malicious > 0 else vt.suspicious
-        reasons.append(f"VT={vt.status}({count})")
+    vt_verdict = audit.vt_verdict
+    if vt_verdict and vt_verdict.is_flagged:
+        count = vt_verdict.malicious if vt_verdict.malicious > 0 else vt_verdict.suspicious
+        reasons.append(f"VT={vt_verdict.status}({count})")
+    elif vt_verdict and vt_verdict.is_error:
+        detail = _single_line(vt_verdict.detail) or "lookup_failed"
+        reasons.append(f"VT=error({detail})")
     return reasons
 
 
-def _single_line(value: str) -> str:  # ---- 2
-    cleaned = "".join(" " if not char.isprintable() else char for char in normalize_nfc(value))
+_ANSI_ESCAPE_RE: Final[re.Pattern[str]] = re.compile(
+    r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])"
+)
+
+
+def _single_line(value: str) -> str:  # ---- 3
+    stripped_ansi = _ANSI_ESCAPE_RE.sub("", normalize_nfc(value))
+    cleaned = "".join(" " if not char.isprintable() else char for char in stripped_ansi)
     return " ".join(cleaned.split())
 
 
@@ -60,7 +108,7 @@ def _tree_indent(is_last: bool) -> str:
     return "    " if is_last else "│   "
 
 
-def _group_classified_contents(result: ClassificationResult) -> dict[str, list[ClassifiedContent]]:  # ---- 3
+def _group_classified_contents(result: ClassificationResult) -> dict[str, list[ClassifiedContent]]:  # ---- 4
     """분류 카탈로그의 세부분야 ID별로 분류된 콘텐츠 목록을 그룹화한다."""
     grouped: dict[str, list[ClassifiedContent]] = {
         subcategory.id: []
@@ -75,7 +123,7 @@ def _group_classified_contents(result: ClassificationResult) -> dict[str, list[C
     return grouped
 
 
-def format_classification_summary(result: ClassificationResult) -> str:  # ---- 4
+def format_classification_summary(result: ClassificationResult) -> str:  # ---- 5
     """고정 분류 트리 순서(빈 세부분야 포함)와 미분류 검토 목록을 터미널 출력용 텍스트로 만든다."""
     grouped = _group_classified_contents(result)
 
@@ -117,18 +165,39 @@ def format_classification_summary(result: ClassificationResult) -> str:  # ---- 
     return "\n".join(lines) + "\n"
 
 
-def print_account_dashboard(account_info: dict | None):  # ---- 5
+def _resolve_dashboard_console(target_console: Console | None) -> Console:
+    base = console if target_console is None else target_console
+    if should_disable_color() and base.color_system is not None:
+        return Console(
+            file=base.file,
+            stderr=base.stderr,
+            no_color=True,
+            color_system=None,
+            highlight=False,
+            force_terminal=False,
+        )
+    return base
+
+
+def print_account_dashboard(
+    account_info: Mapping[str, Any] | None,
+    *,
+    target_console: Console | None = None,
+) -> None:  # ---- 6
     """구글 계정 및 드라이브 스토리지 현황을 rich 대시보드로 출력합니다."""
+    dashboard_console = _resolve_dashboard_console(target_console)
     if not account_info:
-        console.print("[yellow]⚠️ 구글 계정 정보 조회를 건너뜁니다 (인증 필요).[/yellow]")
+        dashboard_console.print("[yellow]⚠️ 구글 계정 정보 조회를 건너뜁니다 (인증 필요).[/yellow]")
         return
 
     table = Table(title="📊 [bold cyan]Google Drive 계정 & 스토리지 상태[/bold cyan]", show_header=True, header_style="bold magenta")
     table.add_column("항목", style="cyan", width=20)
     table.add_column("상태 / 정보", style="green")
 
-    table.add_row("👤 사용자", account_info.get("name", "Unknown"))
-    table.add_row("📧 계정 이메일", account_info.get("email", "Unknown"))
+    safe_name = escape_rich_markup(_single_line(str(account_info.get("name", "Unknown"))))
+    safe_email = escape_rich_markup(_single_line(str(account_info.get("email", "Unknown"))))
+    table.add_row("👤 사용자", safe_name)
+    table.add_row("📧 계정 이메일", safe_email)
 
     limit_gb = account_info.get("limit_gb")
     usage_gb = account_info.get("usage_gb", 0)
@@ -143,20 +212,25 @@ def print_account_dashboard(account_info: dict | None):  # ---- 5
 
     table.add_row("📁 드라이브 순수 사용", f"{account_info.get('drive_usage_gb', 0)} GB")
 
-    console.print(table)
+    dashboard_console.print(table)
 
 
 # ======== 노트 ========
-# 1 공용 Rich 콘솔
-#   설명: 출력용 Console 인스턴스를 모듈 하나에 둬서 command_dispatcher와 테스트가 같은 객체를 바꿔 끼울 수 있게 한다.
-#   관련: src/doctree/doctree_cli/command_dispatcher.py
-# 2 한 줄 정화
+# 1 NO_COLOR / TERM=dumb 비활성화 규칙
+#   설명: NO_COLOR가 빈 문자열이 아닌 값으로 설정되거나 TERM=dumb이면 force_terminal=False·color_system=None으로 PTY에서도 ANSI 코드를 완전히 억제한다.
+#   관련: NO_COLOR (https://no-color.org/)
+# 2 표준출력/표준오류 콘솔 분리
+#   설명: 정상 데이터는 console(stdout), 모든 오류 메시지는 error_console(stderr)로 분리해 JSON 파이프와 스크립트 파싱을 오염시키지 않는다.
+#   관련: CLIG.dev (https://clig.dev/#output)
+# 3 한 줄 정화
 #   설명: 비출력 제어문자를 공백으로 바꾸고 공백을 접는다. 파일명에 줄바꿈이 있어도 트리 출력이 깨지지 않는다.
-#   개념: 터미널 출력 정화
-# 3 세부분야별 묶기
+#   관련: 『굳코드 배드코드』 Ch.2(출력 인젝션 방어)
+# 4 세부분야별 묶기
 #   설명: 분류 카탈로그에 없는 세부분야 ID가 나오면 ValueError로 막는다(분류기가 이미 걸렀어야 할 불변식).
-# 4 분류 트리 출력
-#   설명: 고정 분류 트리 순서 그대로, 빈 세부분야도 (0)으로 보여 주고 마지막에 [미분류·검토 대기] 목록을 붙인다. 이름 정렬은 casefold 기준이다.
 #   관련: src/doctree/content_taxonomy/category_classifier.py
-# 5 계정 대시보드
-#   설명: account_info가 None(인증 안 됨)이면 경고만 내고 건너뛴다. 이메일 등 계정 정보는 화면에만 출력하고 저장하지 않는다.
+# 5 분류 트리 출력
+#   설명: 고정 분류 트리 순서 그대로, 빈 세부분야도 (0)으로 보여 주고 마지막에 [미분류·검토 대기] 목록을 붙인다.
+#   관련: config/category_tree.yaml
+# 6 계정 대시보드
+#   설명: 사용자 이름·이메일에 Rich 마크업 문자('[')가 포함돼도 escape로 이스케이프해 표시가 깨지지 않게 한다.
+#   관련: 『굳코드 배드코드』 Ch.2(출력 인젝션 방어)

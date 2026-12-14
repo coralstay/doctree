@@ -1,0 +1,12 @@
+# {project_name}
+
+> freeride (`{profile}` 프로필) 표준 디렉토리 규격에 따라 구성된 프로젝트 워크스페이스입니다.
+
+## 표준 디렉토리 구조 및 1:1 미러링 규격
+- `content_data/`: `contents/<도서명>/`를 1:1로 미러링한 페이지별 PDF 파싱 중간 결과물 (`index.json`, `*-Npage.txt`, `*.txt` IR, `assets/*.{png,svg}`)
+- `contents/`: 구글 드라이브에서 가져온 원본 도서 PDF 및 2단 VLM 전처리/구조화 중간 산출물 (`.ocr/<도서명>/page_NNNN.{ocr.txt,vlm.txt,md}`) 보관소 (`.gitignore` 대상)
+- `practice/`: `<도서명>/<장>/<절>` 계층으로 생성된 4대 표준 파일(`README.md`, `PITFALLS.md`, `main.*`, `test.*`) 및 `.skeleton/` 실습(Kata)과 단위 테스트 코드
+- `scripts/`: 실습 실행·테스트·초기화·역추적·스니펫 도구
+- `tips/`: `[[snippet]]` / `@snippet` 마커로 추출된 퍼블리시 전 스니펫 레지스트리(`snippets_registry.json`), 대시보드(`snippets.md`), 블로그 원고(`posts/`)
+- `.opensource/`: 실습에 참고·연동하는 외부 오픈소스 저장소
+- `.book-sources/`: 도서 부록·예제 코드 저장소 심볼릭 링크 (판본 고정)

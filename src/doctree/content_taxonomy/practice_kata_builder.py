@@ -1,12 +1,21 @@
 # ---
 # title: practice_kata_builder
-# description: content_data 중간 결과물에서 실습·테스트 프레임워크(practice/)를 생성한다 (폐기된 PDF 파이프라인 잔재)
+# description: content_data 중간 결과물에서 실습·테스트 프레임워크(practice/)를 생성한다
 # authors: [coralstay]
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] content_data IR 또는 index.json에서 언어별 실습 과제(practice/) 패키지를 일관되게 생성하고,
+#   심볼릭 링크 탈출 읽기·쓰기(CWE-22/CWE-59), 개행·템플릿 코드 인젝션(CWE-94), 항목별 언어(item_lang) PITFALLS.md 불일치를 차단한다.
+#   참고: 『굳코드 배드코드』 Ch.3-4, 『리팩터링 2판』 함수 분해, 『읽기 쉬운 코드』 축약 변수 제거,
+#   『Code Complete 2』 불변 컨텍스트 객체, OWASP ASVS v5.0 V5.3.2,
+#   MITRE CWE-22/CWE-59/CWE-94 (https://cwe.mitre.org/data/definitions/94.html).
+# [동작] 입력: content_data 디렉터리 또는 IR 항목 목록 → 처리: 안전한 마크다운 읽기,
+#   장·절 그룹화, DOT SVG 렌더링, 읽기전용 README/PITFALLS/.skeleton 생성 → 출력: PracticeBuildResult.
+# [확인] pytest tests/content_taxonomy/test_practice_kata_builder.py (심링크 탈출 차단·항목 언어 반영·백필/검증).
+# [한계] Graphviz dot 바이너리가 미설치된 환경에서는 SVG 대신 플레이스홀더 SVG 폴백에 의존한다.
 """중간 결과물(content_data/<도서명>/*page.txt)을 장·절·주제별로 묶어 실습·테스트 프레임워크(practice/)를 생성하는 빌더 (Step 4: doctree practice)."""
 from __future__ import annotations
 
@@ -19,17 +28,12 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
+from doctree.runtime_env.atomic_io import atomic_write_text
 from doctree.runtime_env.boundary_errors import ClassificationError
+from doctree.runtime_env.dot_renderer import render_dot_to_svg, sanitize_dot_label
+from doctree.runtime_env.pdf_primitives import DEFAULT_TOC_CHAPTER, build_default_toc_entry
 from doctree.runtime_env.track_manifest import load_track_manifest
-from doctree.runtime_env.workspace_settings import (
-    DEFAULT_TOC_CHAPTER,
-    PathLike,
-    atomic_write_text,
-    build_default_toc_entry,
-    normalize_nfc,
-    render_dot_to_svg,
-    sanitize_dot_label,
-)
+from doctree.runtime_env.workspace_settings import PathLike, normalize_nfc
 
 __all__ = [
     "SUPPORTED_LANG_MAP",
@@ -179,7 +183,7 @@ _TEST_TEMPLATE_BY_LANG: Final[Mapping[str, str]] = MappingProxyType(
             "#include <cassert>\n"
             "#include <iostream>\n\n"
             "int main() {\n"
-            '    std::cout << "PASS: {section_slug}" << std::endl;\n'
+            '    std::cout << "PASS: {section_slug_lit}" << std::endl;\n'
             "    return 0;\n"
             "}\n"
         ),
@@ -187,22 +191,34 @@ _TEST_TEMPLATE_BY_LANG: Final[Mapping[str, str]] = MappingProxyType(
             "// Unit test: {header}\n"
             "public class Test {\n"
             "    public static void main(String[] args) {\n"
-            '        System.out.println("PASS: {section_slug}");\n'
+            '        System.out.println("PASS: {section_slug_lit}");\n'
             "    }\n"
             "}\n"
         ),
         "sql": "-- Unit test: {header}\nEXPLAIN {ref_code}\n",
-        "ts": '// Unit test: {header}\nconsole.log("PASS: {section_slug}");\n',
+        "ts": '// Unit test: {header}\nconsole.log("PASS: {section_slug_lit}");\n',
         "py": (
             "# Unit test: {header}\n"
             "import pathlib\n\n"
             'if __name__ == "__main__":\n'
             '    main_file = pathlib.Path(__file__).with_name("main.py")\n'
             "    assert main_file.is_file()\n"
-            '    print("PASS: {section_slug}")\n'
+            '    print("PASS: {section_slug_lit}")\n'
         ),
     }
 )
+
+_CONTROL_CHARS_RE: Final[re.Pattern[str]] = re.compile(r"[\x00-\x1f\x7f\u0085\u2028\u2029]+")
+_KATA_TEMPLATE_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"\{(?:header|section_slug_lit|ref_code)\}")
+
+
+def _sanitize_single_line_meta(raw_text: str) -> str:
+    cleaned = _CONTROL_CHARS_RE.sub(" ", normalize_nfc(raw_text))
+    return " ".join(cleaned.split())
+
+
+def _escape_double_quoted_literal(single_line_text: str) -> str:
+    return single_line_text.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _default_main_and_test_templates(
@@ -214,15 +230,22 @@ def _default_main_and_test_templates(
     lang_ext: str,
 ) -> tuple[str, str, str]:
     """언어별(py/cpp/java/sql/ts) 목표 코드, 스켈레톤 main.<ext>, 단위 테스트 test.<ext>를 반환한다."""
-    header = f"content={content_name} | chapter={chapter_dir} | section={section_slug} | pages={pages_label}"
+    safe_content = _sanitize_single_line_meta(content_name)
+    safe_chapter = _sanitize_single_line_meta(chapter_dir)
+    safe_section = _sanitize_single_line_meta(section_slug)
+    safe_pages = _sanitize_single_line_meta(pages_label)
+    header = f"content={safe_content} | chapter={safe_chapter} | section={safe_section} | pages={safe_pages}"
     comment = _COMMENT_PREFIX_BY_LANG[lang_ext]
     ref_code = target_code or _DEFAULT_REF_CODE_BY_LANG[lang_ext]
-    main_code = f"{comment} @snippet {section_slug}\n{comment} {header}\n{ref_code}\n"
-    test_code = (
-        _TEST_TEMPLATE_BY_LANG[lang_ext]
-        .replace("{header}", header)
-        .replace("{section_slug}", section_slug)
-        .replace("{ref_code}", ref_code)
+    main_code = f"{comment} @snippet {safe_section}\n{comment} {header}\n{ref_code}\n"
+    replacements = {
+        "{header}": header,
+        "{section_slug_lit}": _escape_double_quoted_literal(safe_section),
+        "{ref_code}": ref_code,
+    }
+    test_code = _KATA_TEMPLATE_TOKEN_RE.sub(
+        lambda match: replacements[match.group(0)],
+        _TEST_TEMPLATE_BY_LANG[lang_ext],
     )
     return ref_code, main_code, test_code
 
@@ -236,6 +259,14 @@ def _parse_page_number(raw_page: Any, default: int = 1) -> int:
     return default
 
 
+def _is_dict_list(value: Any, *, nonempty: bool = False) -> bool:
+    if not isinstance(value, list):
+        return False
+    if nonempty and not value:
+        return False
+    return all(isinstance(entry, dict) for entry in value)
+
+
 def _load_content_index(content_dir: Path) -> dict[str, Any]:  # ---- 1
     index_path = content_dir / "index.json"
     if not content_dir.is_dir() or not index_path.is_file():
@@ -247,32 +278,40 @@ def _load_content_index(content_dir: Path) -> dict[str, Any]:  # ---- 1
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise ClassificationError(f"{index_path}: index.json을 읽을 수 없습니다: {exc}") from exc
 
-    if (
-        not isinstance(index_data, dict)
-        or not isinstance(index_data.get("pages"), list)
-        or not index_data["pages"]
-        or not all(isinstance(page, dict) for page in index_data["pages"])
-    ):
+    if not isinstance(index_data, dict) or not _is_dict_list(index_data.get("pages"), nonempty=True):
         raise ClassificationError(f"{index_path}: 유효한 pages 목록이 없습니다.")
     raw_toc = index_data.get("toc")
-    if raw_toc is not None and (
-        not isinstance(raw_toc, list) or not all(isinstance(entry, dict) for entry in raw_toc)
-    ):
+    if raw_toc is not None and not _is_dict_list(raw_toc):
         raise ClassificationError(f"{index_path}: toc 필드는 객체 목록이어야 합니다.")
     return index_data
 
 
-def _resolve_practice_dir(c_dir: Path, content_name: str, practice_root: PathLike | None) -> Path:
-    content_data_root = next((p for p in c_dir.parents if p.name == "content_data"), None)
+def _assert_no_symlink_chain(resolved_root: Path, target_path: Path) -> None:
+    current = resolved_root
+    for part in target_path.relative_to(resolved_root).parts:
+        current = current / part
+        if current.is_symlink():
+            raise ClassificationError(f"심볼릭 링크 출력 경로는 허용되지 않습니다: {current}")
+
+
+def _resolve_practice_dir(content_data_dir: Path, content_name: str, practice_root: PathLike | None) -> Path:
+    content_data_root = next((p for p in content_data_dir.parents if p.name == "content_data"), None)
     rel_subpath = (
-        Path(*(normalize_nfc(part) for part in c_dir.relative_to(content_data_root).parts))
+        Path(*(normalize_nfc(part) for part in content_data_dir.relative_to(content_data_root).parts))
         if content_data_root is not None
         else Path(content_name)
     )
     if practice_root is not None:
-        return Path(practice_root).resolve() / rel_subpath
-    base_parent = content_data_root.parent if content_data_root is not None else c_dir.parent
-    return base_parent / "practice" / rel_subpath
+        practice_base = Path(practice_root)
+    else:
+        base_parent = content_data_root.parent if content_data_root is not None else content_data_dir.parent
+        practice_base = base_parent / "practice"
+    if practice_base.is_symlink():
+        raise ClassificationError(f"심볼릭 링크 practice/ 디렉터리는 허용되지 않습니다: {practice_base}")
+    resolved_base = practice_base.resolve()
+    practice_dir = resolved_base / rel_subpath
+    _assert_no_symlink_chain(resolved_base, practice_dir)
+    return practice_dir
 
 
 def _resolve_toc_entries(index_data: dict[str, Any], content_name: str) -> list[dict[str, Any]]:
@@ -309,35 +348,43 @@ def _group_toc_by_chapter_and_section(
         )
         if raw_ch not in chapter_order:
             chapter_order[raw_ch] = len(chapter_order) + 1
-        ch_slug = _slugify(raw_ch, chapter_order[raw_ch])
+        chapter_slug = _slugify(raw_ch, chapter_order[raw_ch])
 
-        sec_key = (ch_slug, raw_sec)
+        sec_key = (chapter_slug, raw_sec)
         if sec_key not in section_order:
-            chapter_sec_counts[ch_slug] = chapter_sec_counts.get(ch_slug, 0) + 1
-            section_order[sec_key] = chapter_sec_counts[ch_slug]
-        sec_slug = _slugify(raw_sec, section_order[sec_key])
+            chapter_sec_counts[chapter_slug] = chapter_sec_counts.get(chapter_slug, 0) + 1
+            section_order[sec_key] = chapter_sec_counts[chapter_slug]
+        section_slug = _slugify(raw_sec, section_order[sec_key])
 
-        grouped.setdefault((ch_slug, sec_slug), []).append(entry)
+        grouped.setdefault((chapter_slug, section_slug), []).append(entry)
     return grouped
 
 
-def _read_safe_markdown_file(c_dir: Path, md_name: str) -> str | None:  # ---- 2
-    """c_dir 내부의 안전한 중간 결과물(.txt 우선, 레거시 .md 호환)이면 본문을 반환하고, 경로 탈출/미존재 시 None을 반환한다."""
+def _read_confined_text(content_data_dir: Path, candidate: Path) -> str | None:
+    if not candidate.is_file():
+        return None
+    if not candidate.resolve().is_relative_to(content_data_dir.resolve()):
+        return None
+    return candidate.read_text(encoding="utf-8")
+
+
+def _read_safe_markdown_file(content_data_dir: Path, md_name: str) -> str | None:  # ---- 2
+    """content_data_dir 내부의 안전한 중간 결과물(.txt 우선, 레거시 .md 호환)이면 본문을 반환하고, 경로·심링크 탈출 시 None을 반환한다."""
     norm_md = normalize_nfc(md_name)
     safe_name = Path(norm_md).name if norm_md.isprintable() and "\\" not in norm_md else ""
     if not safe_name or safe_name != norm_md or safe_name in (".", ".."):
         return None
-    md_path = c_dir / safe_name
-    if md_path.is_file():
-        return md_path.read_text(encoding="utf-8")
+    md_path = content_data_dir / safe_name
+    text = _read_confined_text(content_data_dir, md_path)
+    if text is not None:
+        return text
     # index.json과 실제 파일 확장자(.txt <-> .md) 간 과도기 호환 폴백
     alt_suffix = ".md" if md_path.suffix == ".txt" else ".txt"
-    alt_path = md_path.with_suffix(alt_suffix)
-    return alt_path.read_text(encoding="utf-8") if alt_path.is_file() else None
+    return _read_confined_text(content_data_dir, md_path.with_suffix(alt_suffix))
 
 
 def _extract_markdown_highlights(
-    c_dir: Path,
+    content_data_dir: Path,
     md_files: tuple[str, ...],
 ) -> tuple[list[str], str, str]:
     body_snippets: list[str] = []
@@ -345,7 +392,7 @@ def _extract_markdown_highlights(
     extracted_code = ""
 
     for md_name in md_files:
-        md_text = _read_safe_markdown_file(c_dir, md_name)
+        md_text = _read_safe_markdown_file(content_data_dir, md_name)
         if md_text is None:
             continue
         if not extracted_dot and (dot_m := _DOT_BLOCK_RE.search(md_text)):
@@ -386,30 +433,30 @@ class _KataBuildContext:
 
 def _build_kata_dot_code(
     content_name: str,
-    ch_slug: str,
-    sec_slug: str,
+    chapter_slug: str,
+    section_slug: str,
     pages: tuple[int, ...],
     extracted_dot: str,
 ) -> str:
-    graph_id = f"Kata_{_DOT_ID_UNSAFE_RE.sub('_', sec_slug).strip('_') or 'Section'}"
+    graph_id = f"Kata_{_DOT_ID_UNSAFE_RE.sub('_', section_slug).strip('_') or 'Section'}"
     safe_content_name = sanitize_dot_label(content_name)
-    safe_ch_slug = sanitize_dot_label(ch_slug)
-    safe_sec_slug = sanitize_dot_label(sec_slug)
+    safe_chapter_slug = sanitize_dot_label(chapter_slug)
+    safe_section_slug = sanitize_dot_label(section_slug)
     return extracted_dot or (
         f"digraph {graph_id} {{\n"
         f'    rankdir=LR;\n'
         f'    node [shape=record, fontname="Menlo", fontsize=11];\n'
-        f'    concept [label="{{{safe_content_name} | {safe_ch_slug}}}"];\n'
-        f'    kata [label="{{{safe_sec_slug} | Pages {pages[0]}..{pages[-1]}}}"];\n'
+        f'    concept [label="{{{safe_content_name} | {safe_chapter_slug}}}"];\n'
+        f'    kata [label="{{{safe_section_slug} | Pages {pages[0]}..{pages[-1]}}}"];\n'
         f"    concept -> kata;\n"
         f"}}"
     )
 
 
 def _build_pitfalls_markdown(
-    ctx: _KataBuildContext,
-    ch_slug: str,
-    sec_slug: str,
+    build_context: _KataBuildContext,
+    chapter_slug: str,
+    section_slug: str,
     pages_label: str,
     pitfall_notes: Sequence[str],
 ) -> str:
@@ -423,24 +470,24 @@ def _build_pitfalls_markdown(
         )
     )
     return (
-        f"# ⚠️ {ctx.content_name} — {ch_slug} / {sec_slug} Pitfalls ({pages_label})\n\n"
+        f"# ⚠️ {build_context.content_name} — {chapter_slug} / {section_slug} Pitfalls ({pages_label})\n\n"
         f"## 1. 언제 제대로 동작하지 않는가 (Failure Modes & Edge Cases)\n\n"
         f"{failure_items}\n\n"
         f"## 2. 자주 하는 실수 (Common Mistakes & Anti-Patterns)\n\n"
         f"- 원문({pages_label})의 핵심 제약 조건을 생략하고 해피 패스(Happy Path)만 구현하는 실수를 피하세요.\n"
         f"- 타입 변환, 오프셋 계산(Off-by-one), 리소스 해제 누락 여부를 함께 확인하세요.\n\n"
         f"## 3. 성능·메모리·환경 유의사항 (Performance & Environment Caveats)\n\n"
-        f"- 대상 언어(`.{ctx.lang_ext}`) 컴파일러/런타임 버전 및 운영체제·커널 환경에 따른 동작 차이를 점검하세요.\n"
+        f"- 대상 언어(`.{build_context.lang_ext}`) 컴파일러/런타임 버전 및 운영체제·커널 환경에 따른 동작 차이를 점검하세요.\n"
         f"- 불필요한 복사, 대용량 입력 시 시간·공간 복잡도 급증 구간이 없는지 확인하세요.\n\n"
         f"## 4. 디버깅 체크리스트 (Verification Checklist)\n\n"
-        f"- [ ] `main.{ctx.lang_ext}` 실행 결과가 `README.md`의 목표 출력과 정확히 일치하는가?\n"
-        f"- [ ] `test.{ctx.lang_ext}` 단위 테스트에 경계값·예외 케이스를 추가해 통과했는가?\n"
+        f"- [ ] `main.{build_context.lang_ext}` 실행 결과가 `README.md`의 목표 출력과 정확히 일치하는가?\n"
+        f"- [ ] `test.{build_context.lang_ext}` 단위 테스트에 경계값·예외 케이스를 추가해 통과했는가?\n"
         f"- [ ] 원문({pages_label})의 수식·다이어그램·코드 제약을 모두 반영했는가?\n"
     )
 
 
 def _write_kata_files(
-    ctx: _KataBuildContext,
+    build_context: _KataBuildContext,
     kata_dir: Path,
     texts: tuple[str, str],
     codes: tuple[str, str],
@@ -450,104 +497,130 @@ def _write_kata_files(
     for file_path, file_content, is_readonly in (
         (kata_dir / "README.md", readme_text, True),
         (kata_dir / "PITFALLS.md", pitfalls_text, True),
-        (kata_dir / ".skeleton" / f"main.{ctx.lang_ext}", main_code, True),
-        (kata_dir / ".skeleton" / f"test.{ctx.lang_ext}", test_code, True),
-        (kata_dir / f"main.{ctx.lang_ext}", main_code, False),
-        (kata_dir / f"test.{ctx.lang_ext}", test_code, False),
+        (kata_dir / ".skeleton" / f"main.{build_context.lang_ext}", main_code, True),
+        (kata_dir / ".skeleton" / f"test.{build_context.lang_ext}", test_code, True),
+        (kata_dir / f"main.{build_context.lang_ext}", main_code, False),
+        (kata_dir / f"test.{build_context.lang_ext}", test_code, False),
     ):
-        if ctx.overwrite or not file_path.is_file():
+        _assert_no_symlink_chain(build_context.practice_content_dir, file_path)
+        if build_context.overwrite or not file_path.is_file():
             atomic_write_text(file_path, file_content, readonly=is_readonly)
     return kata_dir
 
 
 def _build_single_kata_package(  # ---- 3
-    ctx: _KataBuildContext,
-    ch_slug: str,
-    sec_slug: str,
+    build_context: _KataBuildContext,
+    chapter_slug: str,
+    section_slug: str,
     entries: list[dict[str, Any]],
 ) -> Path:
     pages = tuple(_parse_page_number(e.get("page"), default=1) for e in entries)
     md_files = tuple(
-        normalize_nfc(str(e.get("md_file") or "")).strip() or f"{ctx.content_name}-{p}page.txt"
+        normalize_nfc(str(e.get("md_file") or "")).strip() or f"{build_context.content_name}-{p}page.txt"
         for e, p in zip(entries, pages, strict=True)
     )
     body_snippets, extracted_dot, extracted_code = _extract_markdown_highlights(
-        ctx.content_dir, md_files
+        build_context.content_dir, md_files
     )
     concept_lines, pitfall_notes = _split_concepts_and_pitfalls(body_snippets)
 
     concept_summary = (
         "\n".join(concept_lines[:6])
         if concept_lines
-        else f"{ctx.content_name} {ch_slug} {sec_slug} 핵심 개념 요약"
+        else f"{build_context.content_name} {chapter_slug} {section_slug} 핵심 개념 요약"
     )
-    dot_code = _build_kata_dot_code(ctx.content_name, ch_slug, sec_slug, pages, extracted_dot)
+    dot_code = _build_kata_dot_code(build_context.content_name, chapter_slug, section_slug, pages, extracted_dot)
 
-    kata_dir = ctx.practice_content_dir / ch_slug / sec_slug
-    svg_filename = f"{sec_slug}-diag1.svg"
-    render_dot_to_svg(dot_code, kata_dir / "assets" / svg_filename, dot_bin=ctx.dot_bin)
+    kata_dir = build_context.practice_content_dir / chapter_slug / section_slug
+    svg_filename = f"{section_slug}-diag1.svg"
+    svg_path = kata_dir / "assets" / svg_filename
+    _assert_no_symlink_chain(build_context.practice_content_dir, svg_path)
+    render_dot_to_svg(dot_code, svg_path, dot_bin=build_context.dot_bin)
 
     pages_label = f"{pages[0]}p" if len(pages) == 1 else f"{pages[0]}p ~ {pages[-1]}p"
     ref_code, main_code, test_code = _default_main_and_test_templates(
-        ctx.content_name, ch_slug, sec_slug, pages_label, extracted_code, ctx.lang_ext
+        build_context.content_name, chapter_slug, section_slug, pages_label, extracted_code, build_context.lang_ext
     )
 
     page_links = "\n".join(
-        f"- [{md_f}]({Path(os.path.relpath(ctx.content_dir / md_f, kata_dir)).as_posix()})"
+        f"- [{md_f}]({Path(os.path.relpath(build_context.content_dir / md_f, kata_dir)).as_posix()})"
         for md_f in md_files
     )
     readme_text = (
-        f"# {ctx.content_name} — {ch_slug} / {sec_slug}\n\n"
+        f"# {build_context.content_name} — {chapter_slug} / {section_slug}\n\n"
         f"## 1. 원문 페이지 링크 ({pages_label})\n\n{page_links}\n\n"
         f"## 2. 핵심 개념 요약 및 DOT 다이어그램\n\n{concept_summary}\n\n"
         f"![DOT 다이어그램](assets/{svg_filename})\n\n```dot\n{dot_code}\n```\n\n"
         f"## 3. 따라 칠 목표 코드 및 예상 출력\n\n"
-        f"```{ctx.lang_ext}\n{ref_code}\n```\n\n```text\nPASS: {sec_slug}\n```\n"
+        f"```{build_context.lang_ext}\n{ref_code}\n```\n\n```text\nPASS: {section_slug}\n```\n"
     )
-    pitfalls_text = _build_pitfalls_markdown(ctx, ch_slug, sec_slug, pages_label, pitfall_notes)
-    return _write_kata_files(ctx, kata_dir, (readme_text, pitfalls_text), (main_code, test_code))
+    pitfalls_text = _build_pitfalls_markdown(build_context, chapter_slug, section_slug, pages_label, pitfall_notes)
+    return _write_kata_files(build_context, kata_dir, (readme_text, pitfalls_text), (main_code, test_code))
+
+
+def _first_item_str(item: Mapping[str, Any], keys: tuple[str, ...], default: str) -> str:
+    for key in keys:
+        value = item.get(key)
+        if value is not None:
+            text = str(value).strip()
+            if text:
+                return text
+    return default
+
+
+def _extract_item_pitfalls(item: Mapping[str, Any]) -> list[str]:
+    raw_pitfalls = item.get("pitfalls")
+    if isinstance(raw_pitfalls, (list, tuple)):
+        return [str(entry) for entry in raw_pitfalls]
+    return []
 
 
 def _build_kata_from_ir_item(
-    ctx: _KataBuildContext,
+    build_context: _KataBuildContext,
     index: int,
     item: Mapping[str, Any],
 ) -> tuple[str, Path]:
-    raw_ch = str(item.get("section_dir") or item.get("chapter_dir") or DEFAULT_TOC_CHAPTER)
-    ch_slug = _slugify(raw_ch, 1)
-    raw_sec = str(item.get("section_slug") or item.get("slug") or item.get("title") or f"item_{index}")
-    sec_slug = _slugify(raw_sec, index)
+    chapter_slug = _slugify(_first_item_str(item, ("section_dir", "chapter_dir"), DEFAULT_TOC_CHAPTER), 1)
+    section_slug = _slugify(_first_item_str(item, ("section_slug", "slug", "title"), f"item_{index}"), index)
     page_num = _parse_page_number(item.get("page"), default=1)
     pages_label = f"{page_num}p"
-    kata_dir = ctx.practice_content_dir / ch_slug / sec_slug
+    kata_dir = build_context.practice_content_dir / chapter_slug / section_slug
 
-    dot_code = _build_kata_dot_code(ctx.content_name, ch_slug, sec_slug, (page_num,), "")
-    svg_filename = f"{sec_slug}-diag1.svg"
-    render_dot_to_svg(dot_code, kata_dir / "assets" / svg_filename, dot_bin=ctx.dot_bin)
+    dot_code = _build_kata_dot_code(build_context.content_name, chapter_slug, section_slug, (page_num,), "")
+    svg_filename = f"{section_slug}-diag1.svg"
+    svg_path = kata_dir / "assets" / svg_filename
+    _assert_no_symlink_chain(build_context.practice_content_dir, svg_path)
+    render_dot_to_svg(dot_code, svg_path, dot_bin=build_context.dot_bin)
 
-    item_lang = SUPPORTED_LANG_MAP.get(str(item.get("lang") or "").strip().lower(), ctx.lang_ext)
-    raw_target = str(item.get("target_code") or "").strip()
-    ref_code, default_main, default_test = _default_main_and_test_templates(
-        ctx.content_name, ch_slug, sec_slug, pages_label, raw_target, item_lang
+    raw_lang = _first_item_str(item, ("lang",), "").lower()
+    item_lang = SUPPORTED_LANG_MAP.get(raw_lang, build_context.lang_ext)
+    item_context = _KataBuildContext(
+        build_context.content_dir,
+        build_context.practice_content_dir,
+        build_context.content_name,
+        item_lang,
+        build_context.overwrite,
+        build_context.dot_bin,
     )
-    custom_test = str(item.get("test_code") or "").strip() or default_test
-    expected_out = str(item.get("expected_output") or "").strip() or f"PASS: {sec_slug}"
-    concept_text = str(item.get("concept") or "").strip() or f"{ctx.content_name} {sec_slug} 핵심 개념"
-    raw_pitfalls = item.get("pitfalls")
-    pitfalls = [str(p) for p in raw_pitfalls] if isinstance(raw_pitfalls, (list, tuple)) else []
+    raw_target = _first_item_str(item, ("target_code",), "")
+    ref_code, default_main, default_test = _default_main_and_test_templates(
+        item_context.content_name, chapter_slug, section_slug, pages_label, raw_target, item_lang
+    )
+    custom_test = _first_item_str(item, ("test_code",), default_test)
+    expected_out = _first_item_str(item, ("expected_output",), f"PASS: {section_slug}")
+    concept_text = _first_item_str(item, ("concept",), f"{item_context.content_name} {section_slug} 핵심 개념")
+    heading_title = _first_item_str(item, ("title",), section_slug)
+    pitfalls = _extract_item_pitfalls(item)
 
     readme_text = (
-        f"# {ctx.content_name} — {item.get('title') or sec_slug} ({pages_label})\n\n"
+        f"# {item_context.content_name} — {heading_title} ({pages_label})\n\n"
         f"## 1. 핵심 개념 및 원리\n\n{concept_text}\n\n"
         f"![DOT 다이어그램](assets/{svg_filename})\n\n"
         f"## 2. 따라 칠 목표 코드 및 예상 출력\n\n"
         f"```{item_lang}\n{ref_code}\n```\n\n```text\n{expected_out}\n```\n"
     )
-    pitfalls_text = _build_pitfalls_markdown(ctx, ch_slug, sec_slug, pages_label, pitfalls)
-    item_ctx = _KataBuildContext(
-        ctx.content_dir, ctx.practice_content_dir, ctx.content_name, item_lang, ctx.overwrite, ctx.dot_bin
-    )
-    return ch_slug, _write_kata_files(item_ctx, kata_dir, (readme_text, pitfalls_text), (default_main, custom_test))
+    pitfalls_text = _build_pitfalls_markdown(item_context, chapter_slug, section_slug, pages_label, pitfalls)
+    return chapter_slug, _write_kata_files(item_context, kata_dir, (readme_text, pitfalls_text), (default_main, custom_test))
 
 
 def build_practice_katas_from_items(
@@ -560,28 +633,28 @@ def build_practice_katas_from_items(
     dot_bin: str = "dot",
 ) -> PracticeBuildResult:
     """통합 섹션형 `.txt` IR(또는 레거시 `ITEMS`) 항목 목록으로 `practice/<도서>/<장>/<절>/` 패키지를 생성한다."""
-    c_dir = Path(content_data_dir).resolve()
-    content_name = normalize_nfc(c_dir.name)
+    resolved_content_dir = Path(content_data_dir).resolve()
+    content_name = normalize_nfc(resolved_content_dir.name)
     if not items:
-        raise ClassificationError(f"{c_dir}: 생성할 실습 IR 항목이 비어 있습니다.")
-    ctx = _KataBuildContext(
-        content_dir=c_dir,
-        practice_content_dir=_resolve_practice_dir(c_dir, content_name, practice_root),
+        raise ClassificationError(f"{resolved_content_dir}: 생성할 실습 IR 항목이 비어 있습니다.")
+    build_context = _KataBuildContext(
+        content_dir=resolved_content_dir,
+        practice_content_dir=_resolve_practice_dir(resolved_content_dir, content_name, practice_root),
         content_name=content_name,
-        lang_ext=resolve_language_extension(c_dir, explicit_lang=lang),
+        lang_ext=resolve_language_extension(resolved_content_dir, explicit_lang=lang),
         overwrite=overwrite,
         dot_bin=dot_bin,
     )
     kata_dirs: list[Path] = []
     chapters_seen: set[str] = set()
-    for idx, item in enumerate(items, 1):
-        ch_slug, k_dir = _build_kata_from_ir_item(ctx, idx, item)
-        chapters_seen.add(ch_slug)
-        kata_dirs.append(k_dir)
+    for item_index, item in enumerate(items, 1):
+        chapter_slug, kata_dir = _build_kata_from_ir_item(build_context, item_index, item)
+        chapters_seen.add(chapter_slug)
+        kata_dirs.append(kata_dir)
     return PracticeBuildResult(
-        content_name=ctx.content_name,
-        practice_content_dir=ctx.practice_content_dir,
-        lang_ext=ctx.lang_ext,
+        content_name=build_context.content_name,
+        practice_content_dir=build_context.practice_content_dir,
+        lang_ext=build_context.lang_ext,
         chapters_count=len(chapters_seen),
         kata_dirs=tuple(kata_dirs),
     )
@@ -596,14 +669,14 @@ def build_practice_katas(  # ---- 4
     dot_bin: str = "dot",
 ) -> PracticeBuildResult:
     """content_data/<콘텐츠명>/ 중간 결과물을 읽어 practice/<콘텐츠명>/<장>/<절>/ 실습 패키지를 생성한다."""
-    c_dir = Path(content_data_dir).resolve()
-    index_data = _load_content_index(c_dir)
-    content_name = normalize_nfc(c_dir.name)
-    ctx = _KataBuildContext(
-        content_dir=c_dir,
-        practice_content_dir=_resolve_practice_dir(c_dir, content_name, practice_root),
+    resolved_content_dir = Path(content_data_dir).resolve()
+    index_data = _load_content_index(resolved_content_dir)
+    content_name = normalize_nfc(resolved_content_dir.name)
+    build_context = _KataBuildContext(
+        content_dir=resolved_content_dir,
+        practice_content_dir=_resolve_practice_dir(resolved_content_dir, content_name, practice_root),
         content_name=content_name,
-        lang_ext=resolve_language_extension(c_dir, explicit_lang=lang),
+        lang_ext=resolve_language_extension(resolved_content_dir, explicit_lang=lang),
         overwrite=overwrite,
         dot_bin=dot_bin,
     )
@@ -611,14 +684,14 @@ def build_practice_katas(  # ---- 4
 
     kata_dirs: list[Path] = []
     chapters_seen: set[str] = set()
-    for (ch_slug, sec_slug), entries in grouped.items():
-        chapters_seen.add(ch_slug)
-        kata_dirs.append(_build_single_kata_package(ctx, ch_slug, sec_slug, entries))
+    for (chapter_slug, section_slug), entries in grouped.items():
+        chapters_seen.add(chapter_slug)
+        kata_dirs.append(_build_single_kata_package(build_context, chapter_slug, section_slug, entries))
 
     return PracticeBuildResult(
-        content_name=ctx.content_name,
-        practice_content_dir=ctx.practice_content_dir,
-        lang_ext=ctx.lang_ext,
+        content_name=build_context.content_name,
+        practice_content_dir=build_context.practice_content_dir,
+        lang_ext=build_context.lang_ext,
         chapters_count=len(chapters_seen),
         kata_dirs=tuple(kata_dirs),
     )
@@ -657,21 +730,31 @@ def _has_kata_code_or_pitfalls(candidate: Path) -> bool:
     )
 
 
+def _collect_valid_kata_dirs(practice_root: Path) -> list[Path]:
+    return [
+        practice_root,
+        *(
+            candidate
+            for candidate in sorted(practice_root.rglob("*"))
+            if _is_valid_kata_subpath(practice_root, candidate)
+        ),
+    ]
+
+
+def _prune_nested_kata_dirs(all_dirs: list[Path]) -> list[Path]:
+    marked = {directory for directory in all_dirs if _has_kata_code_or_pitfalls(directory)}
+    return [directory for directory in all_dirs if not any(parent in marked for parent in directory.parents)]
+
+
 def _discover_leaf_kata_dirs(practice_root: Path) -> list[Path]:
     """practice_root 하위의 모든 리프 실습(Kata) 디렉터리를 정렬하여 반환한다."""
     if not practice_root.is_dir():
         return []
-    all_dirs = [
-        d
-        for d in (practice_root, *sorted(practice_root.rglob("*")))
-        if d == practice_root or _is_valid_kata_subpath(practice_root, d)
-    ]
-    marked = {d for d in all_dirs if _has_kata_code_or_pitfalls(d)}
-    pruned = [d for d in all_dirs if not any(p in marked for p in d.parents)]
+    pruned = _prune_nested_kata_dirs(_collect_valid_kata_dirs(practice_root))
     if pruned == [practice_root]:
         return [practice_root] if any(practice_root.iterdir()) else []
-    parent_dirs = {d.parent for d in pruned if d != practice_root}
-    return [d for d in pruned if d not in parent_dirs]
+    parent_dirs = {directory.parent for directory in pruned if directory != practice_root}
+    return [directory for directory in pruned if directory not in parent_dirs]
 
 
 def _infer_kata_slugs_and_lang(
@@ -684,24 +767,24 @@ def _infer_kata_slugs_and_lang(
         if kata_dir != practice_root
         else (kata_dir.name,)
     )
-    sec_slug = normalize_nfc(parts[-1])
-    ch_slug = normalize_nfc(parts[-2]) if len(parts) >= 2 else "01_Chapter"
+    section_slug = normalize_nfc(parts[-1])
+    chapter_slug = normalize_nfc(parts[-2]) if len(parts) >= 2 else "01_Chapter"
     content_name = normalize_nfc(parts[-3]) if len(parts) >= 3 else normalize_nfc(practice_root.name)
     detected_ext = next(
         (ext for ext in _KATA_LANG_EXTS if (kata_dir / f"main.{ext}").is_file()),
         None,
     )
     lang_ext = detected_ext or resolve_language_extension(kata_dir, explicit_lang=explicit_lang)
-    return content_name, ch_slug, sec_slug, lang_ext
+    return content_name, chapter_slug, section_slug, lang_ext
 
 
 def _resolve_existing_kata_code(
-    k_dir: Path,
+    kata_dir: Path,
     stem: str,
     fallback: str,
     overwrite: bool,
 ) -> tuple[bool, str]:
-    found = next((k_dir / f"{stem}.{e}" for e in _KATA_LANG_EXTS if (k_dir / f"{stem}.{e}").is_file()), None)
+    found = next((kata_dir / f"{stem}.{ext}" for ext in _KATA_LANG_EXTS if (kata_dir / f"{stem}.{ext}").is_file()), None)
     if found is None:
         return False, fallback
     text = fallback if overwrite else found.read_text(encoding="utf-8", errors="replace")
@@ -709,50 +792,50 @@ def _resolve_existing_kata_code(
 
 
 def _backfill_single_kata_dir(
-    k_dir: Path,
+    kata_dir: Path,
     practice_root: Path,
     explicit_lang: str | None,
     overwrite: bool,
 ) -> bool:
-    content_name, ch_slug, sec_slug, lang_ext = _infer_kata_slugs_and_lang(
-        k_dir, practice_root, explicit_lang
+    content_name, chapter_slug, section_slug, lang_ext = _infer_kata_slugs_and_lang(
+        kata_dir, practice_root, explicit_lang
     )
-    ctx = _KataBuildContext(
-        content_dir=k_dir,
-        practice_content_dir=k_dir.parent,
+    build_context = _KataBuildContext(
+        content_dir=kata_dir,
+        practice_content_dir=kata_dir.parent,
         content_name=content_name,
         lang_ext=lang_ext,
         overwrite=overwrite,
         dot_bin="dot",
     )
-    tpl_lang = (
+    template_language = (
         lang_ext
         if lang_ext in _COMMENT_PREFIX_BY_LANG
-        else resolve_language_extension(k_dir, explicit_lang=explicit_lang)
+        else resolve_language_extension(kata_dir, explicit_lang=explicit_lang)
     )
     ref_code, main_code, test_code = _default_main_and_test_templates(
-        content_name, ch_slug, sec_slug, "실습 과제", "", tpl_lang
+        content_name, chapter_slug, section_slug, "실습 과제", "", template_language
     )
     readme_text = (
-        f"# {content_name} — {ch_slug} / {sec_slug}\n\n"
-        f"## 1. 핵심 개념 요약\n\n{content_name} `{ch_slug}/{sec_slug}` 실습 과제입니다.\n\n"
+        f"# {content_name} — {chapter_slug} / {section_slug}\n\n"
+        f"## 1. 핵심 개념 요약\n\n{content_name} `{chapter_slug}/{section_slug}` 실습 과제입니다.\n\n"
         f"## 2. 따라 칠 목표 코드 및 예상 출력\n\n"
-        f"```{lang_ext}\n{ref_code}\n```\n\n```text\nPASS: {sec_slug}\n```\n"
+        f"```{lang_ext}\n{ref_code}\n```\n\n```text\nPASS: {section_slug}\n```\n"
     )
-    pitfalls_text = _build_pitfalls_markdown(ctx, ch_slug, sec_slug, "실습 과제", ())
-    has_main, skel_main = _resolve_existing_kata_code(k_dir, "main", main_code, overwrite)
-    has_test, skel_test = _resolve_existing_kata_code(k_dir, "test", test_code, overwrite)
-    skel_dir = k_dir / ".skeleton"
-    has_skel_m = any((skel_dir / f"main.{e}").is_file() for e in _KATA_LANG_EXTS)
-    has_skel_t = any((skel_dir / f"test.{e}").is_file() for e in _KATA_LANG_EXTS)
+    pitfalls_text = _build_pitfalls_markdown(build_context, chapter_slug, section_slug, "실습 과제", ())
+    has_main, skel_main = _resolve_existing_kata_code(kata_dir, "main", main_code, overwrite)
+    has_test, skel_test = _resolve_existing_kata_code(kata_dir, "test", test_code, overwrite)
+    skel_dir = kata_dir / ".skeleton"
+    has_skeleton_main = any((skel_dir / f"main.{ext}").is_file() for ext in _KATA_LANG_EXTS)
+    has_skeleton_test = any((skel_dir / f"test.{ext}").is_file() for ext in _KATA_LANG_EXTS)
 
     candidates = (
-        (k_dir / "README.md", readme_text, (k_dir / "README.md").is_file(), True),
-        (k_dir / "PITFALLS.md", pitfalls_text, (k_dir / "PITFALLS.md").is_file(), True),
-        (skel_dir / f"main.{lang_ext}", skel_main, has_skel_m, True),
-        (skel_dir / f"test.{lang_ext}", skel_test, has_skel_t, True),
-        (k_dir / f"main.{lang_ext}", main_code, has_main, False),
-        (k_dir / f"test.{lang_ext}", test_code, has_test, False),
+        (kata_dir / "README.md", readme_text, (kata_dir / "README.md").is_file(), True),
+        (kata_dir / "PITFALLS.md", pitfalls_text, (kata_dir / "PITFALLS.md").is_file(), True),
+        (skel_dir / f"main.{lang_ext}", skel_main, has_skeleton_main, True),
+        (skel_dir / f"test.{lang_ext}", skel_test, has_skeleton_test, True),
+        (kata_dir / f"main.{lang_ext}", main_code, has_main, False),
+        (kata_dir / f"test.{lang_ext}", test_code, has_test, False),
     )
     wrote_any = False
     for file_path, content, exists, is_readonly in candidates:
@@ -770,16 +853,19 @@ def backfill_practice_pitfalls(  # ---- 5
 ) -> tuple[Path, ...]:
     """기존 practice/ 하위 리프 실습 폴더들에 누락된 4대 표준 파일(PITFALLS.md 등)을 일괄 보강한다."""
     root = Path(target_dir).resolve()
-    practice_root = root / "practice" if (root / "practice").is_dir() else root
+    practice_candidate = root / "practice"
+    if practice_candidate.is_symlink():
+        raise ClassificationError(f"심볼릭 링크 practice/ 디렉터리는 허용되지 않습니다: {practice_candidate}")
+    practice_root = practice_candidate if practice_candidate.is_dir() else root
     kata_dirs = [
-        d
-        for d in _discover_leaf_kata_dirs(practice_root)
-        if (d / "README.md").is_file() or _has_kata_code_or_pitfalls(d)
+        candidate_dir
+        for candidate_dir in _discover_leaf_kata_dirs(practice_root)
+        if (candidate_dir / "README.md").is_file() or _has_kata_code_or_pitfalls(candidate_dir)
     ]
     return tuple(
-        k_dir
-        for k_dir in kata_dirs
-        if _backfill_single_kata_dir(k_dir, practice_root, lang, overwrite)
+        kata_dir
+        for kata_dir in kata_dirs
+        if _backfill_single_kata_dir(kata_dir, practice_root, lang, overwrite)
     )
 
 
@@ -808,8 +894,8 @@ def verify_practice_katas(target_dir: PathLike) -> tuple[bool, tuple[str, ...]]:
         return False, (f"practice_dir:{practice_root}",)
 
     missing: list[str] = []
-    for k_dir in kata_dirs:
-        missing.extend(_check_single_kata_dir(k_dir, practice_root))
+    for kata_dir in kata_dirs:
+        missing.extend(_check_single_kata_dir(kata_dir, practice_root))
     return len(missing) == 0, tuple(missing)
 
 

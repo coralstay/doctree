@@ -5,8 +5,13 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-11-06'
+# updated_date: '2026-12-12'
 # ---
+# [왜] command_dispatcher 파사드와 19개 CLI 서브커맨드·경계 오류 stderr 분리·E2E 골든 계약을 검증한다.
+#   참고: 『유닛 테스팅 단위 테스트』 Ch.5, 『리팩터링 2판』 Ch.11(파사드 계약 보존).
+# [동작] auth·status·update·classify·audit·help 등 CLI 인자 파싱, 파사드 re-export 및 BDD 시나리오를 실행한다.
+# [확인] pytest tests/doctree_cli/test_command_dispatcher.py 통과.
+# [한계] .venv/bin/doctree 직접 실행 E2E 3건은 macOS Seatbelt 샌드박스에서 EPERM 제약을 받는다.
 """doctree CLI (src.doctree_cli.command_dispatcher) 통합 검증: auth, status, update, classify, audit."""
 import contextlib
 import io
@@ -118,7 +123,47 @@ class TestParser(unittest.TestCase):
             buf.truncate(0)
             buf.seek(0)
             self.assertEqual(cli.main(["help", "unknown_cmd"]), 1)
-            self.assertIn("알 수 없는 명령어입니다: unknown_cmd", buf.getvalue())
+            unknown_out = buf.getvalue()
+            self.assertIn("알 수 없는 명령어입니다: unknown_cmd", unknown_out)
+            avail_part = unknown_out.split("(사용 가능:", 1)[1].split(")", 1)[0]
+            avail_items = [item.strip() for item in avail_part.split(",")]
+            self.assertIn("help", avail_items)
+            self.assertIn("update", avail_items)
+            self.assertIn("oss", avail_items)
+            self.assertEqual(avail_items.count("layout"), 1)
+
+    def test_dir_build_parser_runtime_context_and_combined_overrides(self):
+        """[Round 4 변이 회귀] dir(cli), build_parser(runtime_context=ctx), 파사드+컨텍스트 병합 오버라이드를 검증한다."""
+        exported = dir(cli)
+        self.assertIn("build_parser", exported)
+        self.assertIn("cmd_oss_find", exported)
+        self.assertIn("SNAPSHOTS_DIR", exported)
+
+        ctx = cli.CliRuntimeContext(overrides={"SNAPSHOTS_DIR": "/ctx/snaps", "CUSTOM_KEY": "ctx-val"})
+        parser_with_ctx = cli.build_parser(runtime_context=ctx)
+        self.assertIs(parser_with_ctx.parse_args(["help"]).cli_runtime_context, ctx)
+        parser_without_ctx = cli.build_parser()
+        self.assertFalse(hasattr(parser_without_ctx.parse_args(["help"]), "cli_runtime_context"))
+
+        # 파사드 오버라이드와 명시적 runtime_context가 공존할 때 병합되며 runtime_context가 우선한다
+        captured_ctx: list[cli.CliRuntimeContext] = []
+
+        def _capture_help(args):
+            captured_ctx.append(args.cli_runtime_context)
+            return 0
+
+        with (
+            patch.object(cli, "WORKSPACE_DIR", "/facade/ws"),
+            patch.object(cli, "SNAPSHOTS_DIR", "/facade/snaps"),
+            patch.object(cli, "cmd_help", side_effect=_capture_help),
+        ):
+            rc = cli.main(["help"], runtime_context=ctx)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured_ctx), 1)
+        merged_ctx = captured_ctx[0]
+        self.assertEqual(merged_ctx.resolve("WORKSPACE_DIR", ""), "/facade/ws")
+        self.assertEqual(merged_ctx.resolve("SNAPSHOTS_DIR", ""), "/ctx/snaps")
+        self.assertEqual(merged_ctx.resolve("CUSTOM_KEY", ""), "ctx-val")
 
     def test_command_required(self):
         """명령 없이 실행하면 사용법을 보여주고 실패한다."""
@@ -195,8 +240,14 @@ def _rec(id_, name, folder="contents", size=1_000_000, sha256=None):
     }
 
 
+@contextlib.contextmanager
 def _console(out):
-    return patch("doctree.doctree_cli.command_dispatcher.console", Console(file=out, width=200, color_system=None))
+    shared = Console(file=out, width=200, color_system=None)
+    with (
+        patch("doctree.doctree_cli.command_dispatcher.console", shared),
+        patch("doctree.doctree_cli.command_dispatcher.error_console", shared),
+    ):
+        yield
 
 
 RECORDS = [_rec("a", "종만북-1권.pdf"), _rec("b", "모르는책.pdf")]
@@ -441,7 +492,9 @@ def test_strict_failure_on_unclassified(local_files, capsys):
     )
 
     assert command(local_files, "--strict") == 1
-    assert "미분류" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "미분류" in captured.err
 
 
 def test_non_strict_review_shows_unknown_file_outside_tree(local_files, capsys):
@@ -489,7 +542,9 @@ def test_invalid_snapshot_fails_cleanly(local_files, text, capsys):
     local_files[2].write_text(text, encoding="utf-8")
 
     assert command(local_files) == 1
-    assert "분류 검증 실패" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "분류 검증 실패" in captured.err
 
 
 def test_invalid_assignment_fails_even_without_strict(local_files, capsys):
@@ -498,7 +553,9 @@ def test_invalid_assignment_fails_even_without_strict(local_files, capsys):
     local_files[1].write_text(yaml.safe_dump(assignments), encoding="utf-8")
 
     assert command(local_files) == 1
-    assert "invented.category" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "invented.category" in captured.err
 
 
 def test_default_settings_resolve_outside_the_working_directory(tmp_path, monkeypatch, capsys):
@@ -566,7 +623,9 @@ def test_now_returns_tz_aware_and_classify_without_snapshot_in_empty_dir_fails(l
             str(assignments),
         ])
     assert code == 1
-    assert "저장된 스냅샷이 없습니다" in capsys.readouterr().out
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "저장된 스냅샷이 없습니다" in captured.err
 
 
 def test_update_vt_checked_summary_and_strict_vt_block(tmp_path):
@@ -958,8 +1017,10 @@ def test_e2e_cli_binary_subprocess_classify_audit_and_update_guard(tmp_path):
             check=False,
         )
         assert res.returncode == spec["exit_code"], f"[{spec_name}] stderr={res.stderr} stdout={res.stdout}"
-        for expected_line in spec["expected_stdout_contains"]:
-            assert expected_line in res.stdout, f"[{spec_name}] missing {expected_line!r} in:\n{res.stdout}"
+        for expected_line in spec.get("expected_stdout_contains", []):
+            assert expected_line in res.stdout, f"[{spec_name}] missing {expected_line!r} in stdout:\n{res.stdout}"
+        for expected_err in spec.get("expected_stderr_contains", []):
+            assert expected_err in res.stderr, f"[{spec_name}] missing {expected_err!r} in stderr:\n{res.stderr}"
 
     # E2E 1) --version, --help, help, auth, status, classify(엄격/비엄격/미분류 차단), audit(클린), sync, scaffold, parse, practice 골든 트랜스크립트 검증
     for spec_name in (
@@ -993,35 +1054,56 @@ def test_e2e_cli_binary_subprocess_classify_audit_and_update_guard(tmp_path):
 # BDD 실행 가능한 명세 (pytest-bdd: doctree_workflows.feature 바인딩)
 # ==============================================================================
 
+FEATURE_DIR = str(Path(__file__).parent)
 FEATURE_FILE = str(Path(__file__).with_name("doctree_workflows.feature"))
 
 
 @pytest.mark.integration
-@scenario(FEATURE_FILE, "[경계 1+2+3] 드라이브 조회부터 분류·린팅·VirusTotal 감사·스냅샷 원자적 저장까지의 전체 Update 파이프라인")
+@scenario(
+    FEATURE_FILE,
+    "[경계 1+2+3] 드라이브 조회부터 분류·린팅·VirusTotal 감사·스냅샷 원자적 저장까지의 전체 Update 파이프라인",
+    features_base_dir=FEATURE_DIR,
+)
 def test_bdd_integration_full_update_pipeline():
     pass
 
 
 @pytest.mark.integration
-@scenario(FEATURE_FILE, "[경계 2+3] 다일차(Day 1 -> Day 2) 스냅샷 변경 추적 및 중복·파일명 점검 통합 파이프라인")
+@scenario(
+    FEATURE_FILE,
+    "[경계 2+3] 다일차(Day 1 -> Day 2) 스냅샷 변경 추적 및 중복·파일명 점검 통합 파이프라인",
+    features_base_dir=FEATURE_DIR,
+)
 def test_bdd_integration_multi_day_pipeline():
     pass
 
 
 @pytest.mark.e2e
-@scenario(FEATURE_FILE, "[경계 1+2+4] 로컬 워크스페이스에 위험 태그(/JavaScript) PDF 유입 시 엄격 모드 E2E 감사 차단")
+@scenario(
+    FEATURE_FILE,
+    "[경계 1+2+4] 로컬 워크스페이스에 위험 태그(/JavaScript) PDF 유입 시 엄격 모드 E2E 감사 차단",
+    features_base_dir=FEATURE_DIR,
+)
 def test_bdd_e2e_audit_blocks_javascript_pdf():
     pass
 
 
 @pytest.mark.e2e
-@scenario(FEATURE_FILE, "[경계 2+4] 자격 증명 없는 환경에서 doctree update 실행 시 기존 스냅샷 무결성 보존 E2E 가드")
+@scenario(
+    FEATURE_FILE,
+    "[경계 2+4] 자격 증명 없는 환경에서 doctree update 실행 시 기존 스냅샷 무결성 보존 E2E 가드",
+    features_base_dir=FEATURE_DIR,
+)
 def test_bdd_e2e_update_preserves_snapshot():
     pass
 
 
 @pytest.mark.integration
-@scenario(FEATURE_FILE, "[Step 1~4 전 과정 통합] 3-Way 동기화·프로젝트 스캐폴딩·PDF 파싱 및 동일성 검증·실습(Kata) 생성 파이프라인")
+@scenario(
+    FEATURE_FILE,
+    "[Step 1~4 전 과정 통합] 3-Way 동기화·프로젝트 스캐폴딩·PDF 파싱 및 동일성 검증·실습(Kata) 생성 파이프라인",
+    features_base_dir=FEATURE_DIR,
+)
 def test_bdd_integration_steps_1_to_4_full_pipeline():
     pass
 

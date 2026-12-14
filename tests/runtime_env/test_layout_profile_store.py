@@ -154,7 +154,7 @@ def test_cli_layout_subcommands_get_set_add_remove_and_error_handling(sample_lay
     buf = io.StringIO()
     test_console = Console(file=buf, width=120, force_terminal=False, color_system=None)
 
-    with patch.object(cli, "console", test_console):
+    with patch.object(cli, "console", test_console), patch.object(cli, "error_console", test_console):
         # 1) get lines
         assert (
             cli.main(
@@ -325,7 +325,7 @@ def test_layout_validation_schema_errors(tmp_path: Path):
     with pytest.raises(ClassificationError, match="YAML 중복 키"):
         load_layout_profiles(dup_yaml)
 
-    with pytest.raises(ClassificationError, match="레이아웃 YAML 설정을 읽을 수 없습니다"):
+    with pytest.raises(ClassificationError, match="YAML 설정을 읽을 수 없습니다"):
         load_layout_profiles(tmp_path / "missing.yaml")
 
 
@@ -372,9 +372,9 @@ def test_layout_mutation_and_storage_boundary_errors(sample_layout_file: Path):
         save_layout_profiles(valid_data, sample_layout_file)
     assert not (sample_layout_file.parent / f".{sample_layout_file.name}.tmp").exists()
 
-    # write_bytes 단계에서 실패해 임시 파일이 생성되지 않은 경우 분기
+    # mkstemp 단계에서 실패해 임시 파일이 생성되지 않은 경우 분기
     with (
-        patch.object(Path, "write_bytes", side_effect=OSError("read-only fs")),
+        patch("tempfile.mkstemp", side_effect=OSError("read-only fs")),
         pytest.raises(SnapshotStorageError, match="레이아웃 설정 저장 실패"),
     ):
         save_layout_profiles(valid_data, sample_layout_file)
@@ -508,6 +508,28 @@ def test_stateful_layout_profile_store_machine() -> None:
         LayoutProfileStoreStateMachine,
         settings=settings(max_examples=25, stateful_step_count=12, deadline=None),
     )
+
+
+def test_fault_injection_yaml_billion_laughs_and_git_path_rejection(tmp_path: Path) -> None:
+    """[Fault Injection] YAML Billion Laughs 별칭 폭탄 및 .git 경로 주입을 안전하게 차단한다."""
+    from doctree.runtime_env.layout_profile_store import read_strict_yaml, validate_safe_relative_path
+
+    bomb_yaml = (
+        "a: &a [lol, lol, lol, lol, lol, lol, lol, lol, lol, lol]\n"
+        "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n"
+        "c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n"
+        "d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\n"
+        "e: [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\n"
+    )
+    bomb_path = tmp_path / "bomb.yaml"
+    bomb_path.write_text(bomb_yaml, encoding="utf-8")
+    with pytest.raises(ClassificationError, match=r"YAML|별칭|확장"):
+        read_strict_yaml(bomb_path)
+
+    for bad_rel in (".git", ".git/config", "sub/.git/hooks"):
+        with pytest.raises(ClassificationError, match="안전한 상대 경로"):
+            validate_safe_relative_path(bad_rel, "directories")
+
 
 
 

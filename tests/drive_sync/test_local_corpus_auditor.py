@@ -5,8 +5,15 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-12-08'
-# updated_date: '2026-12-08'
+# updated_date: '2026-12-12'
 # ---
+# [왜] 로컬 코퍼스·.opensource·.book-sources 양방향 정확 집합 감사, 심링크/숨김파일 필터, packs[0] 추론,
+#   real-estate 기본 매핑(EC-31), 손상 index.json 및 경로 세그먼트 차단을 검증한다.
+#   참고: 『유닛 테스팅 단위 테스트』 Ch.4-5, 『굳코드 배드코드』 Ch.2, Papadakis et al. (2019, arXiv:1808.05969),
+#   ISTQB CTFL v4.0.1 §4.3, MITRE CWE-22.
+# [동작] 추론 분기, 양방향 결함 탐지, 차분(DT-4) 보안 검사 및 Hypothesis NFC 왕복 테스트를 실행한다.
+# [확인] pytest tests/drive_sync/test_local_corpus_auditor.py 통과.
+# [한계] 실제 17개 트랙 전체 디스크 스캔은 임시 워크스페이스 픽스처로 검증한다.
 """`local_corpus_auditor.py` 및 CLI(`sync --sync-corpus`, `audit --tree --local-corpus-map`) 100% 커버리지 테스트."""
 from __future__ import annotations
 
@@ -112,9 +119,9 @@ def _seed_inference_workspace(ws: Path) -> frozenset[str]:
     (ws / "databases" / "contents" / ".hidden").mkdir(parents=True)
     (ws / "databases" / "contents" / "stray.txt").write_text("x", encoding="utf-8")
 
-    # 2) law 추론 분기: packs 배열, 단일 pack, 손상된 JSON, 비-dict JSON
+    # 2) law 추론 분기: packs 배열(packs[0] dict + 비-dict 후속), 단일 pack, 손상된 JSON, 비-dict JSON
     for slug, raw_meta in (
-        ("건축법", json.dumps({"packs": [{"pack": "19_건축법"}]})),
+        ("건축법", json.dumps({"packs": [{"pack": "19_건축법"}, "non-dict-tail"]})),
         ("소득세법", json.dumps({"pack": "05_세법"})),
         ("손상메타", "{corrupt-json"),
         ("배열메타", "[1, 2, 3]"),
@@ -207,9 +214,7 @@ def test_discover_and_sync_local_corpus_map_all_inference_branches(tmp_path: Pat
     assert by_id["oss:custom-law-tool@1.0.0"].track == "research"
 
 
-def test_audit_local_corpora_detects_all_bidirectional_faults(tmp_path: Path) -> None:
-    """미매핑 카테고리·트랙 불일치·폴더/버전/심볼릭링크 누락·디스크 미등록 항목 검출을 전수 검증한다."""
-    ws = tmp_path / "ws"
+def _seed_bidirectional_audit_workspace(ws: Path) -> None:
     (ws / "law" / "contents" / "정상법령").mkdir(parents=True)
     (ws / "law" / "contents" / "정상법령" / "정상법령.md").write_text("# 법\n", encoding="utf-8")
     (ws / "law" / "contents" / "빈폴더").mkdir(parents=True)
@@ -225,12 +230,23 @@ def test_audit_local_corpora_detects_all_bidirectional_faults(tmp_path: Path) ->
     (ws / ".opensource" / "unreg-pkg" / "v1").mkdir(parents=True)
     (ws / ".opensource" / ".cache").mkdir(parents=True)
     (ws / ".opensource" / "index.json").write_text("{}", encoding="utf-8")
-
     py_links = ws / "handcrafted-python" / ".opensource"
     py_links.mkdir(parents=True)
     (py_links / "numpy").symlink_to("../../.opensource/numpy/v2.2.1")
-    # research 링크는 누락시켜 심볼릭 링크 누락 분기 유도
 
+    book_ok = ws / ".book-sources" / "clean-code" / "v1"
+    book_ok.mkdir(parents=True)
+    (book_ok / "sample.py").write_text("x = 1\n", encoding="utf-8")
+    (ws / ".book-sources" / "unreg-book" / "v1").mkdir(parents=True)
+    py_book_links = ws / "handcrafted-python" / ".book-sources"
+    py_book_links.mkdir(parents=True)
+    (py_book_links / "clean-code").symlink_to("../../.book-sources/clean-code/v1")
+
+
+def test_audit_local_corpora_detects_all_bidirectional_faults(tmp_path: Path) -> None:
+    """미매핑 카테고리·트랙 불일치·폴더/버전/심볼릭링크 누락·.book-sources·디스크 미등록 항목을 정확 집합 등치로 검증한다."""
+    ws = tmp_path / "ws"
+    _seed_bidirectional_audit_workspace(ws)
     entries = (
         LocalCorpusEntry("c_ok", "contents", "law", "정상법령", "law.tax-accounting"),
         LocalCorpusEntry("c_empty", "contents", "law", "빈폴더", "law.tax-accounting"),
@@ -239,13 +255,12 @@ def test_audit_local_corpora_detects_all_bidirectional_faults(tmp_path: Path) ->
         LocalCorpusEntry("c_wrong_tr", "contents", "business", "정상법령", "law.tax-accounting"),
         LocalCorpusEntry("o_missing_ver", "opensource", "math", "sympy", "opensource.math-scientific", "1.13", ("math",)),
         LocalCorpusEntry(
-            "o_bad_link",
-            "opensource",
-            "handcrafted-python",
-            "numpy",
-            "opensource.python-ai",
-            "v2.2.1",
-            ("handcrafted-python", "research"),
+            "o_bad_link", "opensource", "handcrafted-python", "numpy", "opensource.python-ai",
+            "v2.2.1", ("handcrafted-python", "research"),
+        ),
+        LocalCorpusEntry(
+            "b_ok", "book_source", "handcrafted-python", "clean-code", "opensource.python-ai",
+            "v1", ("handcrafted-python",),
         ),
     )
     ctx = LocalCorpusAuditContext(
@@ -255,31 +270,29 @@ def test_audit_local_corpora_detects_all_bidirectional_faults(tmp_path: Path) ->
         drive_matched_dirs=frozenset(),
         all_tracks=frozenset({"law", "architecture", "business", "handcrafted-python", "math"}),
     )
-    findings = audit_local_corpora(entries, ctx)
-    codes_targets = {(f.code, f.target) for f in findings}
-    assert ("missing_local_corpus", "law/contents/빈폴더") in codes_targets
-    assert ("missing_local_corpus", "architecture/contents/시방서") in codes_targets
-    assert ("unmapped_category", "c_unmapped") in codes_targets
-    assert ("wrong_track", "c_wrong_tr") in codes_targets
-    assert ("missing_local_corpus", ".opensource/sympy/1.13") in codes_targets
-    assert ("missing_local_corpus", "research/.opensource/numpy") in codes_targets
-    assert ("unregistered_local_corpus", "law/contents/미등록법령") in codes_targets
-    assert ("unregistered_local_corpus", ".opensource/unreg-pkg") in codes_targets
+    codes_targets = {(f.code, f.target) for f in audit_local_corpora(entries, ctx)}
+    assert codes_targets == {
+        ("missing_local_corpus", "law/contents/빈폴더"),
+        ("missing_local_corpus", "architecture/contents/시방서"),
+        ("unmapped_category", "c_unmapped"),
+        ("wrong_track", "c_wrong_tr"),
+        ("missing_local_corpus", "business/contents/정상법령"),
+        ("missing_local_corpus", ".opensource/sympy/1.13"),
+        ("missing_local_corpus", "research/.opensource/numpy"),
+        ("unregistered_local_corpus", "law/contents/미등록법령"),
+        ("unregistered_local_corpus", ".opensource/unreg-pkg"),
+        ("unregistered_local_corpus", ".book-sources/unreg-book"),
+    }
 
 
-def test_cli_sync_corpus_and_audit_local_corpus_map_options(tmp_path: Path) -> None:
-    """`doctree sync --sync-corpus`와 `doctree audit --tree --local-corpus-map` CLI 연동을 검증한다."""
+def _seed_cli_sync_audit_fixtures(tmp_path: Path) -> tuple[Path, Path, Path, Path, Path]:
     ws = tmp_path / "ws"
     b_pdf, sha_pdf = _make_pdf_bytes("sql_book")
     (ws / "databases" / "contents" / "SqlBook").mkdir(parents=True)
     (ws / "databases" / "contents" / "SqlBook" / "SqlBook.pdf").write_bytes(b_pdf)
     (ws / "law" / "contents" / "건축법").mkdir(parents=True)
     (ws / "law" / "contents" / "건축법" / "건축법.md").write_text("# 건축법\n", encoding="utf-8")
-    (ws / "law" / "contents" / "건축법" / "metadata.json").write_text(
-        json.dumps({"pack": "19_건축법"}),
-        encoding="utf-8",
-    )
-
+    (ws / "law" / "contents" / "건축법" / "metadata.json").write_text(json.dumps({"pack": "19_건축법"}), encoding="utf-8")
     cat_tree = tmp_path / "category_tree.yaml"
     cat_tree.write_text(
         "schema_version: 1\ncategories:\n"
@@ -298,59 +311,32 @@ def test_cli_sync_corpus_and_audit_local_corpus_map_options(tmp_path: Path) -> N
         json.dumps({"count": 1, "records": [{"id": "f1", "name": "SqlBook.pdf", "sha256": sha_pdf, "size_bytes": len(b_pdf)}]}),
         encoding="utf-8",
     )
-    corpus_yaml = tmp_path / "local_corpus_map.yaml"
+    return ws, cat_tree, cat_map, snaps, tmp_path / "local_corpus_map.yaml"
 
+
+def test_cli_sync_corpus_and_audit_local_corpus_map_options(tmp_path: Path) -> None:
+    """`doctree sync --sync-corpus`와 `doctree audit --tree --local-corpus-map` CLI 연동을 검증한다."""
+    ws, cat_tree, cat_map, snaps, corpus_yaml = _seed_cli_sync_audit_fixtures(tmp_path)
     buf = io.StringIO()
     with patch.object(cli, "console", Console(file=buf, force_terminal=False, width=120)):
         rc_sync = cli.main(
-            [
-                "sync",
-                "--workspace-dir",
-                str(ws),
-                "--snapshots-dir",
-                str(snaps),
-                "--sync-corpus",
-                "--local-corpus-map",
-                str(corpus_yaml),
-            ]
+            ["sync", "--workspace-dir", str(ws), "--snapshots-dir", str(snaps), "--sync-corpus", "--local-corpus-map", str(corpus_yaml)]
         )
         rc_audit = cli.main(
             [
-                "audit",
-                "--tree",
-                "--fast",
-                "--strict",
-                "--workspace-dir",
-                str(ws),
-                "--snapshots-dir",
-                str(snaps),
-                "--category-tree",
-                str(cat_tree),
-                "--content-map",
-                str(cat_map),
-                "--local-corpus-map",
-                str(corpus_yaml),
+                "audit", "--tree", "--fast", "--strict",
+                "--workspace-dir", str(ws), "--snapshots-dir", str(snaps),
+                "--category-tree", str(cat_tree), "--content-map", str(cat_map), "--local-corpus-map", str(corpus_yaml),
             ]
         )
-        # 기본 LOCAL_CORPUS_MAP_FILE 자동 해석 분기(workspace_dir=None)도 함께 검증
         with patch.object(cli, "WORKSPACE_DIR", str(ws)), patch.object(cli, "LOCAL_CORPUS_MAP_FILE", str(corpus_yaml)):
             rc_default_map = cli.main(
                 [
-                    "audit",
-                    "--tree",
-                    "--fast",
-                    "--strict",
-                    "--snapshots-dir",
-                    str(snaps),
-                    "--category-tree",
-                    str(cat_tree),
-                    "--content-map",
-                    str(cat_map),
+                    "audit", "--tree", "--fast", "--strict", "--snapshots-dir", str(snaps),
+                    "--category-tree", str(cat_tree), "--content-map", str(cat_map),
                 ]
             )
-    assert rc_sync == 0
-    assert rc_audit == 0
-    assert rc_default_map == 0
+    assert rc_sync == 0 and rc_audit == 0 and rc_default_map == 0
     assert "로컬 코퍼스·오픈소스 매핑 동기화 완료: 1건" in buf.getvalue()
     assert "로컬 코퍼스·OSS 1건" in buf.getvalue()
 
@@ -376,3 +362,39 @@ def test_property_local_corpus_roundtrip_preserves_nfc_and_clean_audit(slug: str
             all_tracks=ALL_HANDCRAFTED_TRACKS,
         )
         assert audit_local_corpora(reloaded, ctx) == ()
+
+
+def test_differential_dt4_local_corpus_security_corrupt_index_and_real_estate_default(tmp_path: Path) -> None:
+    """[Differential DT-4 + Adversarial EC-31] 손상 index.json 차단, ../ 슬러그 거부, real-estate 기본 카테고리 매핑을 검증한다."""
+    from doctree.runtime_env.boundary_errors import ClassificationError
+
+    # 1) EC-31: real-estate 트랙 기본 카테고리 매핑이 real-estate.appraisal이어야 한다
+    ws_re = tmp_path / "ws_re"
+    re_book = ws_re / "real-estate" / "contents" / "감정평가실무"
+    re_book.mkdir(parents=True)
+    (re_book / "감정평가실무.md").write_text("# 감정평가\n", encoding="utf-8")
+    out_re = tmp_path / "re_map.yaml"
+    synced_re = discover_and_sync_local_corpus_map(ws_re, frozenset(), frozenset({"real-estate"}), out_re)
+    assert len(synced_re) == 1
+    assert synced_re[0].category_id == "real-estate.appraisal"
+
+    # 2) 손상된 .opensource/index.json 및 비-객체 JSON 배열은 무음 스킵하지 않고 ClassificationError 발생
+    ws_corrupt = tmp_path / "ws_corrupt"
+    (ws_corrupt / ".opensource").mkdir(parents=True)
+    (ws_corrupt / ".opensource" / "index.json").write_text("{broken-json", encoding="utf-8")
+    with pytest.raises(ClassificationError, match=r"index\.json"):
+        discover_and_sync_local_corpus_map(ws_corrupt, frozenset(), frozenset({"law"}), tmp_path / "bad.yaml")
+    (ws_corrupt / ".opensource" / "index.json").write_text("[1, 2]", encoding="utf-8")
+    with pytest.raises(ClassificationError, match="JSON 객체"):
+        discover_and_sync_local_corpus_map(ws_corrupt, frozenset(), frozenset({"law"}), tmp_path / "bad2.yaml")
+
+    # 3) 경로 순회 세그먼트('../')가 포함된 slug/track/version은 YAML 로드 시점에 차단한다
+    trav_yaml = tmp_path / "trav_corpus.yaml"
+    trav_yaml.write_text(
+        "schema_version: 1\ncorpora:\n"
+        "  - id: evil\n    kind: contents\n    track: law\n    slug: '../etc'\n    category_id: law.tax-accounting\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ClassificationError, match="경로 세그먼트"):
+        load_local_corpus_map(trav_yaml)
+

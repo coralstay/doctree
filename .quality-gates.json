@@ -1,0 +1,16 @@
+{
+  "source_paths": [
+    "src/doctree"
+  ],
+  "baseline_path": ".quality-gates-baseline.json",
+  "exclude_globs": [
+    ".git/**",
+    ".venv/**",
+    "__pycache__/**",
+    "*.bak",
+    ".hypothesis/**",
+    ".ruff_cache/**",
+    ".idea/**",
+    "snapshots/**"
+  ]
+}
