@@ -1,5 +1,7 @@
 # 📚 doctree — 구글 드라이브 & 로컬 기술 도서 PDF 스냅샷·분류·레이아웃 규격·보안 감사 CLI
 
+구글 드라이브와 로컬 학습 트랙(`freeride/*`)에 분산된 기술 원서 PDF의 메타데이터 스냅샷·분류·3-Way 동기화·표준 스캐폴딩·전사 검증·보안 감사를 수행하는 **`doctree` 툴체인 계열 정본 명령줄 도구(Command-Line Interface)**입니다. 수련 과제 트랙 본체는 [`freeride`](https://github.com/coralstay/freeride) 계열이 담당하며, 거시 목표는 [`coralstay` 프로필 대문(실험 1 · 지식의 코드화)](https://github.com/coralstay/coralstay)을 따릅니다.
+
 > 원본 PDF를 단 한 바이트도 내려받지 않고 구글 드라이브의 도서 메타데이터(`file_id`, `SHA-256`, 폴더 경로, 용량)만 수집해 일별 스냅샷(`snapshots/YYYY-MM-DD.json`)으로 기록하고, 18개 대분야·81개 세부분야 고정 분류 체계 검증(`category_tree.yaml` / `content_category_map.yaml`), 다일차 변경 추적(Diff), 중복·파일명 린팅, 프로젝트 레이아웃 프로필 CLI 입출력(`project_layout_profiles.yaml`), 그리고 다운로드 전·후 이중 PDF 위협 감사(VirusTotal / MetaDefender / OTX & 로컬 바이트 정적 분석)를 수행하는 파이썬 CLI 도구입니다.
 
 ---
