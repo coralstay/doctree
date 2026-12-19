@@ -1,1 +1,28 @@
-{"include": ["src/**", "tests/**", "install.sh", "uninstall.sh"], "exclude": ["**/README.md", "**/CHANGELOG.md", "backlog/**", ".opensource/**", ".book-sources/**", "contents/**", "content_data/**", ".venv/**", "snapshots/**", ".agents/**", "docs/**", "tests/**/*.yaml", "tests/**/*.feature"]}
+{
+  "include": [
+    "src/**",
+    "tests/**",
+    "install.sh",
+    "uninstall.sh"
+  ],
+  "exclude": [
+    "**/README.md",
+    "**/CHANGELOG.md",
+    "backlog/**",
+    ".opensource/**",
+    ".book-sources/**",
+    "contents/**",
+    "content_data/**",
+    ".venv/**",
+    "snapshots/**",
+    ".agents/**",
+    "docs/**",
+    "tests/**/*.yaml",
+    "tests/**/*.feature",
+    "docs/docsync/facts.v1.json",
+    "docs/docsync/evidence.v1.json",
+    "docs/.legacy/**",
+    "**/.legacy/**",
+    "**/*.legacy"
+  ]
+}
