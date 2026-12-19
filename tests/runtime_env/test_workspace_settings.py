@@ -5,7 +5,7 @@
 # license: AGPL-3.0-only
 # status: draft
 # created_date: '2026-11-06'
-# updated_date: '2026-12-12'
+# updated_date: '2026-12-19'
 # ---
 # [왜] 런타임 설정, Code Complete 2 피트니스 한도(<=65줄·<=7파라미터·<=3중첩), 순환참조 0건 및 동시성/장애 내성을 검증한다.
 #   참고: 『Building Evolutionary Architectures 2판』 Ch.2(자동 Fitness Function), 『Code Complete 2』 Ch.7, 『리팩터링 2판』.
@@ -388,32 +388,40 @@ class TestSelfDocumentingNamingAndSymmetry(unittest.TestCase):
                 if isinstance(node, ast.ImportFrom):
                     self._assert_import_node_respects_boundaries(py_file, layer, node)
 
-    def test_readme_documents_all_modules_subcommands_and_valid_links(self):
-        """README.md는 모든 도메인·테스트 모듈, 18개 CLI 서브커맨드 및 유효한 로컬 상대 경로 링크를 정합하게 유지한다."""
+    def _assert_markdown_local_links_exist(self, md_path: Path, text: str) -> None:
         re_mod = importlib.import_module("re")
+        for match in re_mod.finditer(r"\]\(([^)#\s]+)(?:#L\d+(?:-L\d+)?)?\)", text):
+            rel = match.group(1)
+            if not rel.startswith(("http://", "https://")):
+                self.assertTrue((md_path.parent / rel).resolve().exists(), f"{md_path.name} 깨진 로컬 링크: {rel}")
+
+    def test_readme_documents_all_modules_subcommands_and_valid_links(self):
+        """README.md와 docs/GUIDE.md는 모든 도메인·테스트 모듈, 19개 CLI 서브커맨드 및 유효한 로컬 상대 경로 링크를 정합하게 유지한다."""
         dispatcher_mod = importlib.import_module("doctree.doctree_cli.command_dispatcher")
 
-        readme_text = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertNotIn("handcrafted/research/toolchain", readme_text)
-        self.assertNotIn("`handcrafted`, `research`, `toolchain`", readme_text)
+        readme_path = ROOT / "README.md"
+        guide_path = ROOT / "docs" / "GUIDE.md"
+        readme_text = readme_path.read_text(encoding="utf-8")
+        guide_text = guide_path.read_text(encoding="utf-8")
+        self.assertIn("docs/GUIDE.md", readme_text)
+        combined_text = f"{readme_text}\n{guide_text}"
+        self.assertNotIn("handcrafted/research/toolchain", combined_text)
+        self.assertNotIn("`handcrafted`, `research`, `toolchain`", combined_text)
 
         for py_file in sorted((ROOT / "src" / "doctree").rglob("*.py")):
             if py_file.name != "__init__.py":
-                self.assertIn(py_file.name, readme_text, f"README.md 누락 모듈: {py_file.name}")
+                self.assertIn(py_file.name, combined_text, f"문서 누락 모듈: {py_file.name}")
         for test_file in sorted((ROOT / "tests").rglob("test_*.py")):
-            self.assertIn(test_file.name, readme_text, f"README.md 누락 테스트 파일: {test_file.name}")
+            self.assertIn(test_file.name, combined_text, f"문서 누락 테스트 파일: {test_file.name}")
 
         topic_map = dispatcher_mod.build_parser().parse_args(["help"]).topic_parsers
         subcmds = sorted(k[0] for k in topic_map if len(k) == 1)
         self.assertEqual(len(subcmds), 19)
         for subcmd in subcmds:
-            self.assertIn(f"doctree {subcmd}", readme_text, f"README.md CLI 레퍼런스 누락 명령: {subcmd}")
+            self.assertIn(f"doctree {subcmd}", combined_text, f"문서 CLI 레퍼런스 누락 명령: {subcmd}")
 
-        for match in re_mod.finditer(r"\]\(([^)#\s]+)(?:#L\d+(?:-L\d+)?)?\)", readme_text):
-            rel = match.group(1)
-            if rel.startswith(("http://", "https://")):
-                continue
-            self.assertTrue((ROOT / rel).exists(), f"README.md 깨진 로컬 링크: {rel}")
+        self._assert_markdown_local_links_exist(readme_path, readme_text)
+        self._assert_markdown_local_links_exist(guide_path, guide_text)
 
     def _extract_module_deps_and_check_tmp_literals(self, py_file: Path, mod_name: str) -> set[str]:
         forbidden_tmp_literals = (".current.tmp", ".move_tmp", ".nfc_dir_tmp")
