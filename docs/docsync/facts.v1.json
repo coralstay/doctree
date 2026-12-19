@@ -1,6 +1,10 @@
 {
   "license": "AGPL-3.0-only",
-  "live_code": {},
+  "live_code": {
+    "python": {
+      "requires_python": ">=3.11"
+    }
+  },
   "overall_status": "PASS",
   "repository": "coralstay/doctree",
   "schema_version": 1,

@@ -21,18 +21,19 @@ updated_date: '2026-12-19'
 | :--- | :--- |
 | **대상 저장소** | `coralstay/doctree` |
 | **종합 판정** | **`PASS`** (`0/0` 스냅샷 통과) |
-| **단일 사실 원장 (`facts.v1.json`)** | `docs/docsync/facts.v1.json` (`SHA-256` `f8f29d8677c449e7...`) |
+| **단일 사실 원장 (`facts.v1.json`)** | `docs/docsync/facts.v1.json` (`SHA-256` `07bb886111e7466f...`) |
 | **증거 매니페스트 (`evidence.v1.json`)** | `docs/docsync/evidence.v1.json` |
 | **구 포맷 아카이브 (`.legacy`)** | `docs/.legacy` |
 
 ## 2. 실시간 코드 · 매니페스트 사실 (`live_code` · 풀 리퀘스트 즉시 검증)
 
-*(선언된 `live_code` 항목 없음)*
+| 검증 항목 | 현행 정본 값 |
+| :--- | :--- |
+| **파이썬 요구 버전 (`pyproject.toml`)** | `>=3.11` |
 
 ## 3. 기계 실측 스냅샷 (`snapshot_report` · 원시 파일 재파싱 봉인)
 
-| 검증 항목 | 판정 | 출처 | 기계 추출 수치 | 원시 경로 | `SHA-256` |
-| :--- | :---: | :---: | :--- | :--- | :--- |
+- *(원시 스냅샷 수집기 없음 — 실시간 코드·매니페스트 검증 모드)*
 
 ## 4. 재현 및 무결성 검증 명령
 
